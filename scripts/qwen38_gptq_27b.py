@@ -101,6 +101,10 @@ KSEEDS = {}  # "<file>::<key>" -> k-means seed (log)
 PRE_GAIN_HESSIAN = os.environ.get("PRE_GAIN_HESSIAN", "0") == "1"
 HU_LAYERS = {int(x) for x in os.environ.get("HU_LAYERS", "1,3,10,21,31,40,57,63").split(",")}
 MIX_ROT = os.environ.get("MIX_ROT", "")
+# FREE_DONE=1 (needs EXPORT=1): release each layer once it is exported instead of keeping it in RAM for the final
+# perplexity (which is then skipped): the whole 27B run fits a 32 GB Mac (weights stay memory-mapped until used)
+FREE_DONE = os.environ.get("FREE_DONE", "0") == "1"
+assert not FREE_DONE or EXPORT, "FREE_DONE=1 drops layers: it needs EXPORT=1"
 assert MIX_ROT in ("", "readers", "readers+writers"), MIX_ROT
 ROT, BASIS_ID = None, None  # rot1: R (FP32 tensor or None = identity fold) and basis dict, set in main() from ROT_DIR
 _FIXED_CACHE = {}
@@ -555,7 +559,9 @@ def main():
         del xs, fp
         hs_fp = hs_fp_next
         hs = run_layer(text, i, layer, hs)  # next-layer inputs through the quantized MLP
-        if LOAD_DTYPE != torch.bfloat16:
+        if FREE_DONE:  # the layer is exported: drop it (a 32 GB Mac cannot hold all 64 quantized layers)
+            layer.to("meta")
+        elif LOAD_DTYPE != torch.bfloat16:
             layer.to("cpu", torch.bfloat16)  # done: stored in bf16 (the final perplexity runs in bf16)
         else:
             layer.to("cpu")
@@ -583,8 +589,11 @@ def main():
         del xs, q
         print(f"lm_head {HEAD}: held-out logit SNR {log['head_snr']:.2f} dB ({time.time() - t:.0f}s)", flush=True)
     t = time.time()
-    log["ppl_quant"] = perplexity(text, lm_head, ev)
-    print(f"quantized ppl {log['ppl_quant']:.3f} ({time.time() - t:.0f}s); total {time.time() - t0:.0f}s", flush=True)
+    if not FREE_DONE:
+        log["ppl_quant"] = perplexity(text, lm_head, ev)
+        print(f"quantized ppl {log['ppl_quant']:.3f} ({time.time() - t:.0f}s); total {time.time() - t0:.0f}s", flush=True)
+    else:
+        print(f"FREE_DONE: no quantized perplexity; total {time.time() - t0:.0f}s", flush=True)
     if KSEEDS and "kmeans_seed_global" in log:
         log["kmeans_seed"] = KSEEDS
     if FIXED_CB is not None:
