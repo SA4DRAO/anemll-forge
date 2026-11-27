@@ -105,6 +105,12 @@ MIX_ROT = os.environ.get("MIX_ROT", "")
 # perplexity (which is then skipped): the whole 27B run fits a 32 GB Mac (weights stay memory-mapped until used)
 FREE_DONE = os.environ.get("FREE_DONE", "0") == "1"
 assert not FREE_DONE or EXPORT, "FREE_DONE=1 drops layers: it needs EXPORT=1"
+# Segments (MPS driver memory grows by GBs per layer on macOS 27 and is only returned at process exit): START=<first
+# layer> NLAYERS=<end layer> HS_DIR=<dir> runs layers [START, NLAYERS) and saves the calibration stream to
+# HS_DIR/hs_<end>.pt for the next segment; START=64 without NLAYERS then quantizes only the head.
+START = int(os.environ.get("START", "0"))
+HS_DIR = Path(os.environ["HS_DIR"]) if os.environ.get("HS_DIR") else None
+assert not START or (HS_DIR is not None and not ASYM), "START needs HS_DIR (and no ASYM)"
 assert MIX_ROT in ("", "readers", "readers+writers"), MIX_ROT
 ROT, BASIS_ID = None, None  # rot1: R (FP32 tensor or None = identity fold) and basis dict, set in main() from ROT_DIR
 _FIXED_CACHE = {}
@@ -532,9 +538,15 @@ def main():
             print(f"rot1: embedding / final norm / lm_head folded ({str(LOAD_DTYPE)})", flush=True)
         if EXPORT:
             rf.write_basis_sidecar(BASIS_ID, OUT / "export" / TAG)
-    hs = [text.embed_tokens(cal[b:b + BATCH].to(DEVICE)) for b in range(0, NCAL, BATCH)]
+    if START:  # a later segment: the calibration stream as the previous segment left it
+        hs = [h.to(DEVICE) for h in torch.load(HS_DIR / f"hs_{START:02d}.pt")]
+        print(f"segment from layer {START}: hidden states loaded", flush=True)
+    else:
+        hs = [text.embed_tokens(cal[b:b + BATCH].to(DEVICE)) for b in range(0, NCAL, BATCH)]
     hs_fp = list(hs) if ASYM else None
     for i, layer in enumerate(text.layers):
+        if i < START:
+            continue
         if LAYERS and i >= LAYERS:
             break
         t = time.time()
@@ -574,6 +586,16 @@ def main():
             torch.mps.empty_cache()
         elif DEVICE.type == "cuda":
             torch.cuda.empty_cache()
+        if os.environ.get("MEMLOG") and DEVICE.type == "mps":
+            import subprocess
+            fp = subprocess.run(["top", "-l", "1", "-pid", str(os.getpid()), "-stats", "mem"], capture_output=True,
+                                text=True).stdout.split()[-1]
+            print(f"  mem: footprint {fp}, mps allocated {torch.mps.current_allocated_memory() / 2**30:.1f} GiB, "
+                  f"driver {torch.mps.driver_allocated_memory() / 2**30:.1f} GiB", flush=True)
+    if HS_DIR is not None and LAYERS:  # segment end: hand the stream to the next one (START=<len> runs the head)
+        torch.save([h.cpu() for h in hs], HS_DIR / f"hs_{LAYERS:02d}.pt")
+        print(f"segment {START}-{LAYERS - 1} done: hidden states saved", flush=True)
+        return
     if BASIS_ID is not None and LAYERS:  # NLAYERS test runs: fold the untouched layers too (bf16), so ppl is valid
         for j in range(LAYERS, len(text.layers)):
             rf.fold_layer_module(text.layers[j], text.config.layer_types[j], ROT, BASIS_ID["fold_norms"])
