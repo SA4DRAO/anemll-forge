@@ -245,7 +245,7 @@ class Engine:
         if self.runtime == "coreai":
             cache_format(json.loads((mdir / "manifest.json").read_text()), a.kv_cache_dtype)
         dpath, ddir, dcfg = None, None, None
-        if not a.plain:
+        if not a.plain and not os.environ.get("MTP_DIR"):
             from hf_release import drafter_paths, check_drafter_pair
             dpath, ddir = drafter_paths(mdir, a.draft, a.drafter)
             target = json.loads((mdir / "manifest.json").read_text())
@@ -282,7 +282,23 @@ class Engine:
         self.drafter, self.cycles, self.verify_end = None, 0, 0.0
         self.tm = dict.fromkeys(("draft", "verify", "sample", "ctx", "host"), 0.0)
         self.acc_hist = [0] * 8  # accepted drafts per cycle (0..7), this request
-        if not a.plain:
+        if not a.plain and os.environ.get("MTP_DIR"):   # the checkpoint's own MTP layer drafts (scripts/mtp_drafter.py)
+            assert hasattr(self.model, "call") and self.runtime == "coreai", "MTP_DIR needs a Core AI v3/v4 build"
+            from mtp_drafter import MTPDrafter
+            mtp_dir = Path(os.environ["MTP_DIR"]).expanduser()
+            nw = os.environ.get("MTP_NORMW")   # the target head's final-norm gain 1 + g; default: from the checkpoint
+            if nw:
+                normw = np.load(nw)
+            else:
+                from safetensors import safe_open
+                key = "model.language_model.norm.weight"
+                f = json.loads((mtp_dir / "model.safetensors.index.json").read_text())["weight_map"][key]
+                with safe_open(str(mtp_dir / f), "pt") as s:
+                    normw = 1.0 + s.get_tensor(key).float().numpy()
+            self.drafter = MTPDrafter(mtp_dir, self.model, self.model.emb, self.model.head, normw)
+            self.drafter.fed_ref = lambda: self.fed
+            log(f"drafter: MTP layer of {mtp_dir.name} on {self.drafter.dev}, {self.drafter.K} drafts per cycle")
+        elif not a.plain:
             assert hasattr(self.model, "call"), "--draft needs a v3/v4 build (one T=8 function per chunk)"
             import dflash2_ane_drafter as D
             from dflash2_coreai_drafter import CoreAIDrafter
@@ -386,6 +402,10 @@ class Engine:
             if self.drafter is not None:
                 slot_pos, pending = snap["draft"]
                 d = self.drafter
+                if hasattr(d, "restore_draft"):
+                    d.restore_draft(snap["draft"])
+                    self.fed = list(snap["ids"])
+                    return
                 # slots rewritten since the snapshot hold positions of an abandoned continuation: hide them (the
                 # queued features of the snapshot are written again on the next flush)
                 d.slot_pos = np.where(d.slot_pos == slot_pos, slot_pos, -1)
@@ -447,7 +467,8 @@ class Engine:
             cuts.append((turn_cut, "turn"))
         logits, i = None, reused
         ingest = None
-        if self.drafter is not None and os.environ.get("DRAFT_INGEST", "window") != "all":
+        if self.drafter is not None and os.environ.get("DRAFT_INGEST", "window") != "all" \
+                and not getattr(self.drafter, "needs_all_rows", False):
             ingest = DraftIngestWindows(self.drafter, [c for c, _ in cuts] + [len(ids)])
         progress = PrefillProgress(len(ids) - reused, reused)
         for cut, key in sorted(cuts) + [(len(ids), None)]:
