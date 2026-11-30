@@ -285,6 +285,8 @@ def encode(rnd, q):
         return None, (q / s).round().clamp(-127, 127).to(torch.int8).cpu(), s.reshape(-1).half().cpu()
     if c.dim() == 2 and cd == 1 and c.shape[0] > 1:
         raise ValueError("per-group LUTs are not exported")
+    if q.numel() > 1 << 28:  # lm_head (248K x 5120): the reshaped copy does not fit beside it on a 32 GB Mac's MPS pool
+        q, c, s = q.cpu(), c.cpu(), None if s is None else s.cpu()
     qn = q / s if s is not None else q
     cout, cin = q.shape
     lut = c.reshape(-1, cd)
