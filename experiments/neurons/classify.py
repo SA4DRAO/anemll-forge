@@ -54,7 +54,7 @@ def main():
         t = int(t)
         if t not in vocab_cache:
             vocab_cache[t] = len(vocab)
-            vocab.append(tok.decode([t]))
+            vocab.append(tok.decode([t]).replace("�", "▯"))  # a partial UTF-8 byte of a multi-byte char
         return vocab_cache[t]
 
     cls_cache = {}
