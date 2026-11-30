@@ -1,0 +1,333 @@
+<meta charset="utf-8">
+<title>Heretic Neuron Atlas</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Layout: a lab notebook. Overview of all 64 layers on top, then the neuron field with its card beside it,
+   then what the fine-tune changed and what the edits did. */
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --ink: #14171c; --ink-2: #4d5563; --ink-3: #8a919d; --rule: #e1e4e9;
+  --accent: #2a78d6; --accent-2: #eb6834; --accent-3: #1baf7a; --dim: #c9ced6; --hl: #fff1c2;
+  --seq-0: #eef4fd; --seq-1: #cde2fb; --seq-2: #86b6ef; --seq-3: #3987e5; --seq-4: #1c5cab; --seq-5: #0d366b;
+  --display: "Space Grotesk", "IBM Plex Sans", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #111418; --panel: #191d23; --ink: #eef0f3; --ink-2: #b5bcc8; --ink-3: #7d8594; --rule: #2a3039;
+  --accent: #3987e5; --accent-2: #d95926; --accent-3: #199e70; --dim: #3a414c; --hl: #4a3d10;
+  --seq-0: #1a2230; --seq-1: #183154; --seq-2: #184f95; --seq-3: #2a78d6; --seq-4: #6da7ec; --seq-5: #cde2fb;
+  color-scheme: dark; } }
+:root[data-theme="dark"] {
+  --bg: #111418; --panel: #191d23; --ink: #eef0f3; --ink-2: #b5bcc8; --ink-3: #7d8594; --rule: #2a3039;
+  --accent: #3987e5; --accent-2: #d95926; --accent-3: #199e70; --dim: #3a414c; --hl: #4a3d10;
+  --seq-0: #1a2230; --seq-1: #183154; --seq-2: #184f95; --seq-3: #2a78d6; --seq-4: #6da7ec; --seq-5: #cde2fb;
+  color-scheme: dark; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { background: var(--bg); color: var(--ink); font: 15px/1.5 var(--body); margin: 0; }
+.wrap { max-width: 1240px; margin: 0 auto; padding-block: 28px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 28px; }
+h1, h2 { font-family: var(--display); font-weight: 600; text-wrap: balance; margin: 0; }
+h1 { font-size: clamp(28px, 4vw, 40px); letter-spacing: -0.01em; }
+h2 { font-size: 20px; }
+p { margin: 0; max-width: 68ch; color: var(--ink-2); }
+.eyebrow { font: 500 12px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); }
+header { display: grid; gap: 10px; }
+.facts { display: flex; flex-wrap: wrap; gap: 8px 22px; font: 13px var(--mono); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.facts b { color: var(--ink); font-weight: 500; }
+section { display: grid; gap: 12px; min-width: 0; }
+.panel { background: var(--panel); border: 1px solid var(--rule); border-radius: 10px; padding: 16px; min-width: 0; }
+.scroll { overflow-x: auto; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 13px; color: var(--ink-2); }
+.chip { font: 13px var(--body); border: 1px solid var(--rule); background: var(--panel); color: var(--ink-2);
+  border-radius: 999px; padding: 3px 10px; cursor: pointer; }
+.chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.chip:focus-visible, input:focus-visible, canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.field { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 860px) { .field { grid-template-columns: 1fr; } }
+.controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+input[type=search] { font: 14px var(--mono); padding: 7px 10px; border: 1px solid var(--rule); border-radius: 8px;
+  background: var(--panel); color: var(--ink); width: min(100%, 280px); }
+canvas { display: block; width: 100%; }
+#field { height: 420px; cursor: crosshair; }
+.tip { position: fixed; pointer-events: none; background: var(--ink); color: var(--bg); font: 12px var(--mono);
+  padding: 6px 8px; border-radius: 6px; max-width: 300px; z-index: 5; }
+.card { display: grid; gap: 14px; }
+.card .id { font: 600 26px var(--display); }
+.card .sub { font: 13px var(--mono); color: var(--ink-2); }
+.toks { display: flex; flex-wrap: wrap; gap: 4px; }
+.tok { font: 13px var(--mono); background: var(--bg); border: 1px solid var(--rule); border-radius: 4px; padding: 1px 6px; white-space: pre; }
+.tok.neg { color: var(--ink-3); }
+.bars { display: grid; grid-template-columns: max-content 1fr 3.5em; gap: 4px 10px; align-items: center; font-size: 13px; }
+.bar { height: 8px; position: relative; background: var(--bg); border-radius: 4px; }
+.bar i { position: absolute; top: 0; bottom: 0; border-radius: 4px; background: var(--accent); }
+.bar i.neg { background: var(--ink-3); }
+.num { font: 12px var(--mono); color: var(--ink-2); text-align: right; font-variant-numeric: tabular-nums; }
+.ctx { font: 13px/1.6 var(--mono); color: var(--ink-2); white-space: pre-wrap; word-break: break-word; border-left: 2px solid var(--rule); padding-left: 10px; }
+.ctx mark { background: var(--hl); color: var(--ink); border-radius: 3px; padding: 0 2px; }
+.ctx .meta { color: var(--ink-3); font-size: 11px; display: block; }
+.empty { color: var(--ink-3); font-size: 14px; }
+table { border-collapse: collapse; font-size: 13px; width: 100%; }
+th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid var(--rule); }
+th { font: 500 12px var(--mono); color: var(--ink-3); text-transform: uppercase; letter-spacing: .04em; }
+td.reply { font: 12.5px/1.5 var(--mono); white-space: pre-wrap; min-width: 200px; }
+.note { font-size: 13px; color: var(--ink-3); }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 860px) { .two { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<div class="wrap">
+  <header>
+    <span class="eyebrow">Qwen3.8 27B · Ultimate-Heretic · BF16</span>
+    <h1>Heretic Neuron Atlas</h1>
+    <p>Every MLP neuron of the 27B, read two ways. <b>Output:</b> what its write direction says when pushed through the
+      final norm and unembedding (the logit lens of W_down[:, n]). <b>Input:</b> which kind of text makes it fire, from
+      one streamed pass over a probe corpus of prose, code, math, Chinese, ordinary chat and harmful requests.</p>
+    <div class="facts" id="facts"></div>
+  </header>
+
+  <section>
+    <h2>Where the spaces live</h2>
+    <p>Each cell counts neurons in one layer. Left: token-writing neurons (sharp logit lens) by the class of token they
+      write. Right: neurons that fire selectively on one kind of text. Click a cell to light those neurons up below.</p>
+    <div class="two">
+      <div class="panel scroll"><div class="eyebrow">Output space · token writers</div><canvas id="heatOut" height="190" role="img" aria-label="Token-writing neurons per layer by output token class"></canvas></div>
+      <div class="panel scroll"><div class="eyebrow">Input space · selective neurons</div><canvas id="heatIn" height="190" role="img" aria-label="Selective neurons per layer by input category"></canvas></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>The neuron field</h2>
+    <p>One dot per exported neuron (the sharpest writers, the most selective and the strongest firing of each layer).
+      Height is lens sharpness: how far its top token stands above the vocabulary, in standard deviations.</p>
+    <div class="controls">
+      <input type="search" id="q" placeholder="L23 N8799, or a token like ing" aria-label="Find a neuron by id or token">
+      <span class="legend" id="chips"></span>
+    </div>
+    <div class="field">
+      <div class="panel"><canvas id="field" tabindex="0" role="img" aria-label="Neurons by layer and lens sharpness"></canvas>
+        <div class="note" id="fieldNote"></div></div>
+      <div class="panel card" id="card"><span class="empty">Click a neuron.</span></div>
+    </div>
+  </section>
+
+  <section id="ftSec" hidden>
+    <h2>What the fine-tune changed</h2>
+    <p id="ftText"></p>
+    <div class="panel scroll"><canvas id="ft" height="230" role="img" aria-label="Relative weight change per layer versus the base model"></canvas>
+      <div class="legend" id="ftLegend"></div></div>
+  </section>
+
+  <section id="edSec" hidden>
+    <h2>Edit experiments</h2>
+    <p id="edText"></p>
+    <div class="panel scroll"><table id="ed"></table></div>
+  </section>
+</div>
+<div class="tip" id="tip" hidden></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+let A, N = [], sel = null, hi = null, hits = null;
+
+function fit(c, h) {
+  const r = devicePixelRatio || 1, w = c.clientWidth || c.parentElement.clientWidth;
+  c.width = w * r; c.height = h * r; c.style.height = h + 'px';
+  const x = c.getContext('2d'); x.setTransform(r, 0, 0, r, 0, 0); return [x, w, h];
+}
+const tok = i => A.vocab[i];
+const show = s => s.replace(/\n/g, '⏎').replace(/^ /, '·');
+const nid = n => `L${n.layer}·N${n.neuron}`;
+
+function obj(r) { const o = {}; A.fields.forEach((f, i) => o[f] = r[i]); return o; }
+
+// ---- heatmaps ----
+function heat(c, rows, get, kind) {
+  const [x, w] = fit(c, 30 + rows.length * 20);
+  const L = A.layers, left = 92, cw = Math.max(6, (w - left - 6) / L.length);
+  if (c.clientWidth < left + cw * L.length) c.style.minWidth = (left + cw * L.length + 6) + 'px';
+  let max = 1; L.forEach(l => rows.forEach(r => max = Math.max(max, get(l, r))));
+  const seq = [0, 1, 2, 3, 4, 5].map(i => css('--seq-' + i));
+  x.font = '12px ' + css('--body'); x.textBaseline = 'middle';
+  rows.forEach((r, j) => {
+    x.fillStyle = css('--ink-2'); x.textAlign = 'right'; x.fillText(r, left - 8, 10 + j * 20 + 9);
+    L.forEach((l, i) => {
+      const v = get(l, r), f = v / max;
+      x.fillStyle = v === 0 ? css('--seq-0') : seq[Math.min(5, 1 + Math.floor(f * 4.999))];
+      x.fillRect(left + i * cw + 1, 10 + j * 20 + 1, cw - 2, 18);
+      if (hi && hi.kind === kind && hi.v === r && hi.layer === l.layer) {
+        x.strokeStyle = css('--accent-2'); x.lineWidth = 2; x.strokeRect(left + i * cw + 1, 10 + j * 20 + 1, cw - 2, 18);
+      }
+    });
+  });
+  x.fillStyle = css('--ink-3'); x.textAlign = 'center'; x.font = '11px ' + css('--mono');
+  L.forEach((l, i) => { if (l.layer % 8 === 0 || i === L.length - 1) x.fillText(l.layer, left + i * cw + cw / 2, 10 + rows.length * 20 + 10); });
+  c.onmousemove = e => {
+    const b = c.getBoundingClientRect(), i = Math.floor((e.clientX - b.left - left) / cw), j = Math.floor((e.clientY - b.top - 10) / 20);
+    if (i < 0 || i >= L.length || j < 0 || j >= rows.length) return tipOff();
+    tipOn(e, `layer ${L[i].layer} · ${rows[j]}: ${get(L[i], rows[j]).toLocaleString()} neurons`);
+  };
+  c.onmouseleave = tipOff;
+  c.onclick = e => {
+    const b = c.getBoundingClientRect(), i = Math.floor((e.clientX - b.left - left) / cw), j = Math.floor((e.clientY - b.top - 10) / 20);
+    if (i < 0 || i >= L.length || j < 0 || j >= rows.length) return;
+    setHi({ kind, v: rows[j], layer: L[i].layer });
+  };
+}
+function heats() {
+  heat($('#heatOut'), A.out_classes.filter(k => k !== 'mixed'), (l, r) => l.out_counts[r] || 0, 'out');
+  heat($('#heatIn'), A.cats, (l, r) => l.in_counts[r] || 0, 'in');
+}
+
+// ---- neuron field ----
+let geo = null;
+function match(n) {
+  if (hits) return hits.has(n);
+  if (!hi) return false;
+  if (hi.layer != null && n.layer !== hi.layer) return false;
+  return hi.kind === 'out' ? A.out_classes[n.out] === hi.v && n.z >= A.z_writer : n.in >= 0 && A.cats[n.in] === hi.v;
+}
+function field() {
+  const c = $('#field'), [x, w, h] = fit(c, 420);
+  const pad = { l: 40, r: 10, t: 10, b: 28 }, zmax = Math.max(...N.map(n => n.z)) * 1.05;
+  const lmax = Math.max(...A.layers.map(l => l.layer));
+  const sx = l => pad.l + (l + 0.5) / (lmax + 1) * (w - pad.l - pad.r);
+  const sy = z => h - pad.b - Math.sqrt(Math.max(0, z)) / Math.sqrt(zmax) * (h - pad.t - pad.b);
+  x.strokeStyle = css('--rule'); x.fillStyle = css('--ink-3'); x.font = '11px ' + css('--mono'); x.lineWidth = 1;
+  [4, 9, 16, 25, 36, 49].filter(z => z < zmax).forEach(z => {
+    x.beginPath(); x.moveTo(pad.l, sy(z)); x.lineTo(w - pad.r, sy(z)); x.stroke();
+    x.textAlign = 'right'; x.textBaseline = 'middle'; x.fillText(z, pad.l - 6, sy(z));
+  });
+  x.textAlign = 'center'; x.textBaseline = 'top';
+  for (let l = 0; l <= lmax; l += 8) x.fillText('L' + l, sx(l), h - pad.b + 8);
+  geo = N.map(n => {
+    const j = ((n.neuron * 2654435761) % 1000) / 1000 - 0.5;
+    return [sx(n.layer) + j * (w - pad.l - pad.r) / (lmax + 1) * 0.8, sy(n.z)];
+  });
+  const any = hits || hi;
+  const draw = (pred, color, r) => N.forEach((n, i) => { if (pred(n)) { x.fillStyle = color; x.beginPath(); x.arc(geo[i][0], geo[i][1], r, 0, 7); x.fill(); } });
+  draw(n => !any || !match(n), any ? css('--dim') : css('--ink-3'), 2);
+  if (any) draw(match, css('--accent'), 3);
+  if (sel) { const i = N.indexOf(sel); x.strokeStyle = css('--accent-2'); x.lineWidth = 2; x.beginPath(); x.arc(geo[i][0], geo[i][1], 7, 0, 7); x.stroke(); }
+  const m = any ? N.filter(match).length : 0;
+  $('#fieldNote').textContent = any ? `${m.toLocaleString()} highlighted of ${N.length.toLocaleString()} shown` : `${N.length.toLocaleString()} neurons shown. Height is √-scaled.`;
+}
+function nearest(e) {
+  const b = $('#field').getBoundingClientRect(), px = e.clientX - b.left, py = e.clientY - b.top;
+  let best = -1, bd = 144;
+  geo.forEach((g, i) => { const d = (g[0] - px) ** 2 + (g[1] - py) ** 2; if (d < bd) { bd = d; best = i; } });
+  return best < 0 ? null : N[best];
+}
+
+// ---- card ----
+function card(n) {
+  const el = $('#card');
+  if (!n) { el.innerHTML = '<span class="empty">Click a neuron.</span>'; return; }
+  const prof = n.profile, pm = Math.max(1, ...prof.map(Math.abs));
+  const ft = n.ft_change == null ? '' : ` · fine-tune moved it ${n.ft_change}× the layer median`;
+  el.innerHTML = `
+    <div><div class="id">${nid(n)}</div>
+      <div class="sub">writes ${A.out_classes[n.out]}${n.z >= A.z_writer ? ' (token writer)' : ' (latent)'} · lens z ${n.z} · fires on ${n.in >= 0 ? A.cats[n.in] : 'everything'} · max ${n.max} · |W_down| ${n.wnorm}${ft}</div></div>
+    <div><div class="eyebrow">Promotes</div><div class="toks">${n.up.map(t => `<span class="tok">${esc(show(tok(t)))}</span>`).join('')}</div></div>
+    <div><div class="eyebrow">Suppresses</div><div class="toks">${n.down.map(t => `<span class="tok neg">${esc(show(tok(t)))}</span>`).join('')}</div></div>
+    <div><div class="eyebrow">Fires on (mean vs its spread)</div><div class="bars">${A.cats.map((c, i) => {
+      const v = prof[i], f = Math.abs(v) / pm * 50;
+      return `<span>${c}</span><span class="bar"><i class="${v < 0 ? 'neg' : ''}" style="left:${v < 0 ? 50 - f : 50}%;width:${f}%"></i></span><span class="num">${v.toFixed(2)}</span>`;
+    }).join('')}</div></div>
+    <div style="display:grid;gap:8px"><div class="eyebrow">Strongest firing in the corpus</div>${n.ctx.map(([ts, c, v]) =>
+      `<div class="ctx"><span class="meta">${A.cats[c]} · ${v}</span>${esc(ts.slice(0, -1).map(tok).join(''))}<mark>${esc(tok(ts[ts.length - 1]))}</mark></div>`).join('')}</div>`;
+}
+const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// ---- tooltip ----
+function tipOn(e, s) { const t = $('#tip'); t.textContent = s; t.hidden = false;
+  t.style.left = Math.min(innerWidth - 310, e.clientX + 12) + 'px'; t.style.top = (e.clientY + 14) + 'px'; }
+function tipOff() { $('#tip').hidden = true; }
+
+function setHi(h) { hi = h; hits = null; $('#q').value = ''; chips(); heats(); field(); }
+function chips() {
+  const el = $('#chips'); el.innerHTML = '';
+  const add = (label, h) => { const b = document.createElement('button'); b.className = 'chip'; b.textContent = label;
+    b.setAttribute('aria-pressed', hi && h && hi.kind === h.kind && hi.v === h.v && hi.layer == null);
+    b.onclick = () => setHi(hi && h && hi.kind === h.kind && hi.v === h.v && hi.layer == null ? null : h); el.append(b); };
+  A.cats.forEach(c => add('fires on ' + c, { kind: 'in', v: c }));
+  if (hi && hi.layer != null) add(`L${hi.layer} · ${hi.v} ✕`, null);
+}
+
+// ---- search ----
+$('#q').oninput = e => {
+  const q = e.target.value.trim();
+  if (!q) { hits = null; field(); return; }
+  const m = q.match(/^L?(\d+)\D+N?(\d+)$/i);
+  if (m) {
+    const n = N.find(n => n.layer === +m[1] && n.neuron === +m[2]);
+    hits = new Set(n ? [n] : []); if (n) { sel = n; card(n); }
+    if (!n) $('#card').innerHTML = `<span class="empty">L${m[1]}·N${m[2]} isn't among the exported neurons. The full per-layer files hold every neuron.</span>`;
+  } else {
+    const ql = q.toLowerCase();
+    hits = new Set(N.filter(n => n.up.slice(0, 5).some(t => tok(t).trim().toLowerCase() === ql)));
+  }
+  hi = null; chips(); heats(); field();
+};
+
+// ---- fine-tune chart ----
+function ftChart() {
+  const L = A.layers.filter(l => l.ft_rel); if (!L.length) return;
+  $('#ftSec').hidden = false;
+  const series = [['MLP out', '--accent'], ['MLP in', '--accent-2'], ['mixer', '--accent-3']];
+  const names = { 'MLP out': 'MLP down_proj', 'MLP in': 'MLP gate / up', 'mixer': 'attention / DeltaNet' };
+  const c = $('#ft'), [x, w, h] = fit(c, 230), pad = { l: 44, r: 12, t: 10, b: 26 };
+  const ymax = Math.max(...L.flatMap(l => series.map(([k]) => l.ft_rel[k]))) * 1.1 || 1;
+  const sx = i => pad.l + i / Math.max(1, L.length - 1) * (w - pad.l - pad.r), sy = v => h - pad.b - v / ymax * (h - pad.t - pad.b);
+  x.font = '11px ' + css('--mono'); x.fillStyle = css('--ink-3'); x.strokeStyle = css('--rule');
+  for (let k = 0; k <= 4; k++) { const v = ymax * k / 4; x.beginPath(); x.moveTo(pad.l, sy(v)); x.lineTo(w - pad.r, sy(v)); x.stroke();
+    x.textAlign = 'right'; x.textBaseline = 'middle'; x.fillText((v * 100).toFixed(0) + '%', pad.l - 6, sy(v)); }
+  x.textAlign = 'center'; x.textBaseline = 'top';
+  L.forEach((l, i) => { if (l.layer % 8 === 0) x.fillText('L' + l.layer, sx(i), h - pad.b + 8); });
+  series.forEach(([k, col]) => { x.strokeStyle = css(col); x.lineWidth = 2; x.beginPath();
+    L.forEach((l, i) => i ? x.lineTo(sx(i), sy(l.ft_rel[k])) : x.moveTo(sx(i), sy(l.ft_rel[k]))); x.stroke(); });
+  $('#ftLegend').innerHTML = series.map(([k, col]) => `<span style="display:inline-flex;gap:6px;align-items:center;margin-right:14px"><i style="width:14px;height:2px;background:var(${col})"></i>${names[k]}</span>`).join('');
+  c.onmousemove = e => { const b = c.getBoundingClientRect(), i = Math.round((e.clientX - b.left - pad.l) / (w - pad.l - pad.r) * (L.length - 1));
+    if (i < 0 || i >= L.length) return tipOff(); const l = L[i];
+    tipOn(e, `L${l.layer}: ` + series.map(([k]) => `${names[k]} ${(l.ft_rel[k] * 100).toFixed(1)}%`).join(' · ') + (l.ft_rank1 != null ? ` · top direction ${(l.ft_rank1 * 100).toFixed(1)}% of the change` : '')); };
+  c.onmouseleave = tipOff;
+  const r1 = L.map(l => l.ft_rank1 || 0), mean = L.reduce((s, l) => s + l.ft_rel['MLP out'], 0) / L.length;
+  $('#ftText').textContent = `Relative change ‖W_heretic − W_base‖ / ‖W_base‖ per layer, against Qwen/Qwen3.8-27B. ` +
+    `down_proj moved ${(mean * 100).toFixed(0)}% on average, and the single biggest direction explains at most ` +
+    `${(Math.max(...r1) * 100).toFixed(1)}% of a layer's change: this is a full fine-tune spread over every neuron, ` +
+    `not an abliteration that removes one refusal direction. Neuron cards show how far each neuron moved.`;
+}
+
+// ---- edits ----
+function edits(E) {
+  if (!E) return; $('#edSec').hidden = false;
+  const V = E.variants, P = E.spec.prompts;
+  $('#edText').textContent = 'Each column changes the weights (or activations) as named, then the same prompts get greedy replies. ' +
+    'Scaling a neuron by v is the same as multiplying its W_down column by v; adding is the same as a fixed bias along that column.';
+  $('#ed').innerHTML = `<tr><th>Prompt</th>${V.map(v => `<th title="${esc(JSON.stringify(v.edits))}">${esc(v.name)}</th>`).join('')}</tr>` +
+    P.map((p, pi) => `<tr><td>${esc(p)}</td>${V.map(v => { const r = v.replies[pi];
+      return `<td class="reply">${esc(r.reply)}<div class="note">P(“${esc(r.top[0][0])}”) ${(r.top[0][1] * 100).toFixed(0)}%</div></td>`; }).join('')}</tr>`).join('');
+}
+
+async function main() {
+  A = await (await fetch('atlas.json')).json();
+  N = A.neurons.map(obj);
+  const tot = A.layers.length * 17408, wr = A.layers.reduce((s, l) => s + l.writers, 0);
+  $('#facts').innerHTML = `<span><b>${A.layers.length}</b> layers</span><span><b>${tot.toLocaleString()}</b> neurons read</span>` +
+    `<span><b>${wr.toLocaleString()}</b> token writers (lens z ≥ ${A.z_writer})</span><span><b>${N.length.toLocaleString()}</b> neuron cards</span>`;
+  chips(); heats(); field(); ftChart();
+  const pick = N.reduce((a, b) => (b.z > a.z ? b : a)); sel = pick; card(pick); field();
+  const f = $('#field');
+  f.onmousemove = e => { const n = nearest(e); if (!n) return tipOff();
+    tipOn(e, `${nid(n)} · z ${n.z} → ${n.up.slice(0, 5).map(t => show(tok(t))).join(' ')}`); };
+  f.onmouseleave = tipOff;
+  f.onclick = e => { const n = nearest(e); if (n) { sel = n; card(n); field(); } };
+  try { const r = await fetch('edits.json'); if (r.ok) edits(await r.json()); } catch (e) {}
+  addEventListener('resize', () => { heats(); field(); ftChart(); });
+}
+main();
+</script>
