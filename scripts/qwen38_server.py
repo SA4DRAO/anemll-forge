@@ -424,12 +424,20 @@ class Engine:
         best = max((s_ for s_ in self.snaps.values()
                     if len(ids) > len(s_["ids"]) and ids[:len(s_["ids"])] == s_["ids"]),
                    key=lambda s_: len(s_["ids"]), default=None)
-        if n and len(ids) > n and ids[:n] == self.fed and (best is None or n >= len(best["ids"])):
-            reused, how = n, "continue (model state is a prefix of the prompt)"
-        elif best is not None:
+        restored = None
+        if best is not None and not (n and len(ids) > n and ids[:n] == self.fed and n >= len(best["ids"])):
             key = next(k for k, v in self.snaps.items() if v is best)
-            self._restore(best)
-            reused, how = len(self.fed), f"restore '{key}' snapshot"
+            try:
+                self._restore(best)
+                restored = key
+            except ValueError as e:  # e.g. a long prompt's snapshot after a short request shrank the context entry
+                del self.snaps[key]
+                log(f"[cache] '{key}' snapshot dropped: {e}")
+                n = 0  # the model state is unknown after a failed restore: start cold below
+        if n and len(ids) > n and ids[:n] == self.fed and restored is None:
+            reused, how = n, "continue (model state is a prefix of the prompt)"
+        elif restored is not None:
+            reused, how = len(self.fed), f"restore '{restored}' snapshot"
         else:
             self.model.reset()
             if self.drafter is not None:
