@@ -3,3 +3,5 @@ spec.json
 edit_result.json
 page/*.json
 night.log*
+loop_*.json
+edit_refusal.json
