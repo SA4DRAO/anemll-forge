@@ -33,3 +33,5 @@ long prompt sent again after one unrelated request.
 - `exp/neuron-atlas`: experiments and results; its server is `main`'s. Looping results are in
   `experiments/neurons/results/`.
 - `wip/box-snapshot-2026-11-04`, `backup/gpu-drafter-bench-stacked`: notes and a backup.
+- `feat/idle-work` (added later): background-priority requests and `scripts/idle_worker.py`, on top of
+  `fix/snapshot-restore`; no change to decode speed expected, not re-measured in this table.
