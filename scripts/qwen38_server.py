@@ -333,6 +333,8 @@ class Engine:
         self.fed, self.snaps = [], {}   # snapshots: "system" (before the first user turn), "turn" (before the last header)
         self.user_hdr = self.tok.encode("<|im_start|>user", add_special_tokens=False)
         self.lock = threading.Lock()
+        self.waiting, self.waiting_lock = 0, threading.Lock()   # foreground requests queued for `lock`
+        self.last_foreground = time.time()
         print(f"[{MODEL_ID}] loaded {'batched prefill' if self.v2 else f'{len(names)} chunks'} + head"
               f"{' + DFlash2 drafter ' + Path(a.draft).name if a.draft else ''} from "
               f"{mdir.name} (ctx {a.ctx}) in {time.time() - t:.0f}s", flush=True)
@@ -892,7 +894,9 @@ def make_handler(engine):
                                  "active_context_entry": getattr(engine.model, "ctx", engine.ctx),
                                  "prefill": getattr(engine, "prefill_stats", None),
                                  "decode": getattr(engine, "decode_stats", None),
-                                 "decode_live": getattr(engine, "decode_live", None)})
+                                 "decode_live": getattr(engine, "decode_live", None),
+                                 "waiting": getattr(engine, "waiting", 0),
+                                 "idle_s": round(time.time() - getattr(engine, "last_foreground", 0))})
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
@@ -930,7 +934,27 @@ def make_handler(engine):
             stream = bool(req.get("stream"))
             include_usage = bool((req.get("stream_options") or {}).get("include_usage"))
             rid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
+            # "priority": "background" (scripts/idle_worker.py): waits for everyone else and is cut short, with
+            # finish_reason "preempted", when another request arrives.
+            # shortcut: its prefill is not interrupted; split the prefill slices if that wait ever hurts
+            background, preempted = req.get("priority") == "background", []
+            if background:
+                while engine.waiting:
+                    time.sleep(0.2)
+            else:
+                with engine.waiting_lock:
+                    engine.waiting += 1
+
+            def yield_now():
+                if background and engine.waiting:
+                    preempted.append(True)
+                return bool(preempted)
+
             with engine.lock:
+                if not background:
+                    with engine.waiting_lock:
+                        engine.waiting -= 1
+                    engine.last_foreground = time.time()
                 try:
                     ids = engine.render(req.get("messages", []), tools, kw)
                 except Exception as e:  # noqa: BLE001
@@ -968,6 +992,8 @@ def make_handler(engine):
                         emit({"role": "assistant", "content": ""})
 
                         def on_text(d):
+                            if yield_now():
+                                return False
                             try:
                                 out = splitter.feed(d)
                                 if out:
@@ -980,7 +1006,9 @@ def make_handler(engine):
                         tail = splitter.feed("", final=True)
                         if tail:
                             emit(tail)
-                        if splitter.calls:  # streamed incrementally above
+                        if preempted:
+                            finish = "preempted"
+                        elif splitter.calls:  # streamed incrementally above
                             finish = "tool_calls"
                         else:
                             _, _, calls = split_output(text, thinking)
@@ -1000,9 +1028,11 @@ def make_handler(engine):
                         return
                 else:
                     text, finish, n, reused, dt = engine.generate(ids, max_tokens, temp, top_p, top_k, stop,
-                                                                  req.get("seed"), lambda d: None, presence, dry, budget,
+                                                                  req.get("seed"), lambda d: not yield_now(), presence, dry, budget,
                                                                   min_p)
                     reasoning, content, calls = split_output(text, thinking)
+                    if preempted:
+                        finish, calls = "preempted", []
                     msg = {"role": "assistant", "content": content or (None if calls else "")}
                     if reasoning:
                         msg["reasoning_content"] = reasoning
@@ -1016,6 +1046,8 @@ def make_handler(engine):
                                      "usage": {"prompt_tokens": len(ids), "completion_tokens": n,
                                                "total_tokens": len(ids) + n,
                                                "prompt_tokens_details": {"cached_tokens": reused}}})
+                if not background:
+                    engine.last_foreground = time.time()
                 t_pre = time.time() - t0 - dt
                 print(f"[{time.strftime('%H:%M:%S')}] prompt {len(ids)} (cached {reused}, prefill "
                       f"{len(ids) - reused} in {t_pre:.1f}s) | gen {n} in {dt:.1f}s ({n / max(dt, 1e-9):.1f} tok/s"
