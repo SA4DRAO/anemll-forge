@@ -1,0 +1,93 @@
+[
+ {
+  "case": "code 1",
+  "ttft": 0.6,
+  "total": 8.3,
+  "prompt": 31,
+  "cached": 0,
+  "prefill_s": 0.4,
+  "gen": 400,
+  "toks": 58.6,
+  "accept": 83,
+  "draft_ms": 14.6,
+  "verify_ms": 98.5
+ },
+ {
+  "case": "prose 1",
+  "ttft": 0.5,
+  "total": 14.5,
+  "prompt": 25,
+  "cached": 0,
+  "prefill_s": 0.4,
+  "gen": 299,
+  "toks": 22.8,
+  "accept": 23,
+  "draft_ms": 15.2,
+  "verify_ms": 97.4
+ },
+ {
+  "case": "code 2",
+  "ttft": 0.5,
+  "total": 8.2,
+  "prompt": 31,
+  "cached": 0,
+  "prefill_s": 0.4,
+  "gen": 400,
+  "toks": 59.3,
+  "accept": 83,
+  "draft_ms": 14.3,
+  "verify_ms": 97.4
+ },
+ {
+  "case": "prose 2",
+  "ttft": 0.5,
+  "total": 14.6,
+  "prompt": 25,
+  "cached": 0,
+  "prefill_s": 0.4,
+  "gen": 299,
+  "toks": 22.7,
+  "accept": 23,
+  "draft_ms": 15.3,
+  "verify_ms": 98.0
+ },
+ {
+  "case": "long cold",
+  "ttft": 65.3,
+  "total": 69.8,
+  "prompt": 17856,
+  "cached": 0,
+  "prefill_s": 65.1,
+  "gen": 100,
+  "toks": 27.3,
+  "accept": 37,
+  "draft_ms": 15.3,
+  "verify_ms": 109.0
+ },
+ {
+  "case": "other request",
+  "ttft": 0.7,
+  "total": 1.9,
+  "prompt": 16,
+  "cached": 0,
+  "prefill_s": 0.6,
+  "gen": 17,
+  "toks": 48.9,
+  "accept": 67,
+  "draft_ms": 14.9,
+  "verify_ms": 98.8
+ },
+ {
+  "case": "long after other",
+  "ttft": 65.0,
+  "total": 70.5,
+  "prompt": 17856,
+  "cached": 0,
+  "prefill_s": 64.8,
+  "gen": 100,
+  "toks": 21.6,
+  "accept": 25,
+  "draft_ms": 15.2,
+  "verify_ms": 108.2
+ }
+]
