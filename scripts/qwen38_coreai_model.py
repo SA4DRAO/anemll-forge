@@ -36,8 +36,8 @@ from pathlib import Path
 
 import numpy as np
 import coreai_compile_guide as G
-from qwen38_kv_cache import (KV_INPUTS, append_rows, cache_format, cache_formats, cache_entries, keep_rows, key_layout,
-                              prefill_groups, prefill_rows, put_rows)
+from qwen38_kv_cache import (KV_INPUTS, append_rows, append_rows_seg, cache_format, cache_formats, cache_entries,
+                              keep_rows, key_layout, prefill_groups, prefill_rows, put_rows, seg_starts)
 
 # (no sklearn stub: qwen3_lut_common imports KMeans lazily; a stub made transformers think sklearn exists)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -360,6 +360,8 @@ class CoreAIQwen:
         return self.kvlen.get(ctx, ctx)
 
     def _alloc_kv(self, ctx: int, keep: int):
+        if getattr(self, "man", {}).get("kv_seg"):
+            raise ValueError("a segmented-KV build (manifest kv_seg) needs the bridge runtime (CoreAIQwenBridge)")
         old = getattr(self, "kv", None)
         L = self.cap(ctx)
         self.kv = []
@@ -424,7 +426,10 @@ class CoreAIQwen:
         self.hi = keep
         ev = {"from": old, "to": ctx, "pos": self.pos, "ms": 1e3 * (time.time() - t0)}
         self.stats["resize"].append(ev)
-        self.log(f"[ctx] {old} -> {ctx} at pos {self.pos}: {keep} KV rows moved in {ev['ms']:.0f} ms")
+        if getattr(self, "kv_seg", 0):
+            self.log(f"[ctx] {old} -> {ctx} at pos {self.pos}: segments bound, no KV rows copied ({ev['ms']:.0f} ms)")
+        else:
+            self.log(f"[ctx] {old} -> {ctx} at pos {self.pos}: {keep} KV rows moved in {ev['ms']:.0f} ms")
         return ev
 
     def fit(self, need: int) -> bool:
@@ -472,8 +477,9 @@ class CoreAIQwen:
             x = xb[0]
         return x
 
-    def call(self, ids):
-        """Run len(ids) <= T tokens at pos (committed by accept). Returns logits (n, vocab) fp16."""
+    def call(self, ids, logits=True):
+        """Run len(ids) <= T tokens at pos (committed by accept). Returns logits (n, vocab) fp16; logits=False skips
+        the output head and returns None (prompt blocks whose logits are discarded)."""
         T, n, p0 = self.T, len(ids), self.pos
         assert 0 < n <= T
         if not self.fit(p0 + n):
@@ -487,11 +493,11 @@ class CoreAIQwen:
 
         async def go():
             y = await self._run_chunks(entry, d, d["x"][0])
-            return await self.head(inputs={"x": y})
+            return await self.head(inputs={"x": y}) if logits else None
         out = self.loop.run_until_complete(go())
         self.stats["calls"] += 1
         self._n, self._prefill = n, False
-        return out["logits"].numpy()[:n]
+        return out["logits"].numpy()[:n] if logits else None
 
     def accept(self, k: int):
         """Commit the first k rows of the last call: their K / V rows go into the caches (rejected rows never do)."""
@@ -520,9 +526,9 @@ class CoreAIQwen:
         return bool(tp) and f"p{tp}_{self.ctx // 1024}k" in self.chunks[0]["fns"] and \
             self.pkvlen.get(self.ctx, self.ctx) == self.cap(self.ctx)
 
-    def prefill_block(self, ids):
+    def prefill_block(self, ids, logits=True):
         """Up to tp() tokens through the current entry's p<rows> entry points, all committed. Returns the last token's
-        logits."""
+        logits; logits=False skips the output head and returns None."""
         n, p0 = len(ids), self.pos
         if not self.fit(p0 + n):
             raise ValueError(f"{p0 + n} positions exceed the largest context {self.ladder[-1]}")
@@ -544,6 +550,8 @@ class CoreAIQwen:
 
         async def go():
             y = await self._run_chunks(entry, d, d["x"][0])
+            if not logits:
+                return None
             hx = self.inp["hx"][1]
             hx[:] = 0
             hx[0, :, 0, 0] = y.numpy()[0, :, 0, n - 1]
@@ -557,7 +565,7 @@ class CoreAIQwen:
         self.hi = max(self.hi, self.pos)
         self.stats["calls"] += 1
         self._prefill = True
-        return out["logits"].numpy()[0]
+        return out["logits"].numpy()[0] if logits else None
 
     def _features(self, n):
         taps = {}
@@ -575,27 +583,31 @@ class CoreAIQwen:
     def features_prefill(self, n):
         return self._features(n)
 
-    def feed(self, ids, on_features=None):
+    def feed(self, ids, on_features=None, logits=True):
         """Prompt tokens from any position: prefill calls of the current entry's size (tp() rows) while more than T
         remain, then T-token calls. A block that would cross into the next context entry moves there first and takes
-        that entry's size (TPS_LONG=32: a 64-row block at the end of the 64K entry becomes 32 rows in the 96K entry)."""
-        logits, i = None, 0
+        that entry's size (TPS_LONG=32: a 64-row block at the end of the 64K entry becomes 32 rows in the 96K entry).
+        Returns the last token's logits. Only the last block runs the output head (the earlier blocks' logits are
+        never read: one head call, about 6 ms on M6, saved per prefill block); logits=False skips it there too and
+        returns None (a prompt fed in slices: only the final slice's logits are used)."""
+        out, i = None, 0
         while i < len(ids):
             r = len(ids) - i
             if r > self.T and self.fit(self.pos + min(r, self.tp() or 64)) and self.has_prefill():
                 blk = ids[i:i + min(r, self.tp())]
                 p0 = self.pos
-                logits = self.prefill_block(blk)
+                out = self.prefill_block(blk, logits=logits and i + len(blk) == len(ids))
                 if on_features and getattr(on_features, "wants", lambda a, n: True)(p0, len(blk)):
                     on_features(self.features_prefill(len(blk)), np.arange(p0, p0 + len(blk)))
             else:
                 blk = ids[i:i + self.T]
-                logits = self.call(blk)[len(blk) - 1]
+                lg = self.call(blk, logits=logits and i + len(blk) == len(ids))
+                out = None if lg is None else lg[len(blk) - 1]
                 if on_features and getattr(on_features, "wants", lambda a, n: True)(self.pos, len(blk)):
                     on_features(self.features(len(blk)), np.arange(self.pos, self.pos + len(blk)))
                 self.accept(len(blk))
             i += len(blk)
-        return logits
+        return out
 
 
 class CoreAIQwenBridge(CoreAIQwen):
@@ -604,6 +616,8 @@ class CoreAIQwenBridge(CoreAIQwen):
     DeltaNet states in two sets per chunk (a call reads set `par` and writes set 1 - par, then par flips; curw always
     views the current set), per-chunk per-entry outputs (y, k/v_new, taps; chunk k's y is chunk k+1's x), head logits.
     Bindings are built once per (entry, parity) and rebuilt after a KV resize."""
+
+    kv_seg = 0   # contiguous KV history unless the manifest has kv_seg (set in __init__)
 
     def __init__(self, ctx=None, ladder=None, root: Path = COREAI_DIR, log=print, kv_cache_dtype="auto",
                  extra_packages=()):
@@ -638,12 +652,16 @@ class CoreAIQwenBridge(CoreAIQwen):
         self.pkvlen = {int(k): v for k, v in man.get("pkv_len", {}).items()}
         self.pctxs = sorted(man.get("pctxs", []))
         self.ctx = ctx or self.ladder[0]
+        self.kv_seg = man.get("kv_seg", 0)  # segmented history: one size or a list of sizes, buffers shared by every entry
+        if self.kv_seg:
+            self.log(f"KV history in segments of {self.kv_seg} rows: a longer context binds more segments, nothing is copied")
         self.c = c = M.cfg()
         self.nkv, self.hd, hid = c["num_key_value_heads"], c["head_dim"], c["hidden_size"]
         nv, dk, dv = (c[k] for k in ("linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim"))
         self.cdim = 2 * c["linear_num_key_heads"] * dk + nv * dv
         self.gshapes = {"conv": (self.P + 3, self.cdim), "rec": (nv, dk, dv), "pend": (nv, 3 * self.P + 1, dv)}
         self.chunks = []
+        self._pkgs = {}  # package file -> Model: a shared-package build (manifest "alias") loads each package once
         t_all = time.time()
         self.compile_guide = G.target_guide(man, root, log=self.log, extra=extra_packages,
                                             mode=int(os.environ.get(MODE_ENV, "0")))
@@ -705,10 +723,15 @@ class CoreAIQwenBridge(CoreAIQwen):
         self.stats = {"calls": 0, "resize": [], "load_s": time.time() - t_all}
 
     def _load(self, file: str, entries: list[str], compiled: str | None = None):
+        shared = getattr(self, "_pkgs", {}).get(file)
+        if shared is not None:  # the second logical chunk of a shared package: same Model, its own functions
+            return shared, {e: shared.function(e) for e in entries}
         target, path = pick_package(self.root, file, compiled, self.log)
         for attempt in range(2):
             try:
                 model = self.B.Model(target, compute="ane")
+                if hasattr(self, "_pkgs"):
+                    self._pkgs[file] = model
                 return model, {e: model.function(e) for e in entries}
             except self.B.BridgeError as e:
                 if attempt or target != path:
@@ -717,7 +740,54 @@ class CoreAIQwenBridge(CoreAIQwen):
                 self.log(f"load of {file} failed ({str(e)[:80]}); purged {n} cache entries, retrying")
                 gc.collect()
 
+    def _alloc_kv_seg(self, ctx: int):
+        """Segmented history: make sure segments [0, n) exist for every attention layer (new ones from the entry's
+        input specs, fresh scales = KV_UNUSED_SCALE) and drop the ones past n (a shrink frees them); existing segments
+        are kept as they are, so growing copies nothing."""
+        old = getattr(self, "kv", None)
+        old_ctx = self.ctx if old is not None else None
+        starts = seg_starts(self.kv_seg, self.cap(ctx))
+        n = len(starts) - 1
+        entry = f"v8_{ctx // 1024}k"
+        mode = self.kv_cache_dtype
+        kv = old if old is not None else [{} for _ in self.chunks]
+        for i, ch in enumerate(self.chunks):
+            f = ch["fns"][entry]
+            d = kv[i]
+            for name in [k for k in d if int(k.rsplit("_", 1)[1]) >= n]:
+                del d[name]
+            for j in ch["att_j"]:
+                for s in KV_INPUTS[mode]:
+                    for g in range(n):
+                        name = f"{s}{j}_{g}"
+                        if name in d:
+                            continue
+                        b = f.buffer("input", name)
+                        S = starts[g + 1] - starts[g]
+                        expected = ((self.nkv, S) if s in ("ks", "vs") else
+                                    (self.nkv, self.hd, S) if s == "k" and self.keys_t else (self.nkv, S, self.hd))
+                        if b.shape != expected:
+                            raise ValueError(f"KV segment layout mismatch for {name}: {b.shape}; expected {expected}")
+                        if s in ("ks", "vs"):
+                            b.np[:] = float(os.environ.get("KV_UNUSED_SCALE", "1"))
+                        d[name] = (b, b.np)
+        self.kv = kv
+        mb = self.chunks[0]["fns"][entry].buffer("input", "mask")
+        self.mask = (mb, mb.np)
+        self.ctx = ctx
+        self._plans = {}
+        if old_ctx is not None and old_ctx != ctx:
+            self._release_entry(old_ctx)
+
+    def _append(self, i, ow, ch, p0, n):
+        if self.kv_seg:
+            append_rows_seg(self.kv[i], ow, ch["att_j"], p0, n, self.kv_cache_dtype, self.kv_seg, self.keys_t)
+        else:
+            append_rows(self.kv[i], ow, ch["att_j"], p0, n, self.kv_cache_dtype, self.keys_t)
+
     def _alloc_kv(self, ctx: int, keep: int):
+        if self.kv_seg:
+            return self._alloc_kv_seg(ctx)
         old = getattr(self, "kv", None)
         old_ctx = self.ctx if old is not None else None
         L = self.cap(ctx)
@@ -779,7 +849,7 @@ class CoreAIQwenBridge(CoreAIQwen):
                 f = ch["fns"][entry]
                 cur, nxt = ch["stb"][self.par], ch["stb"][1 - self.par]
                 ins = {n: b for n, b in shared.items() if n in f.inputs}
-                ins.update({"x": x, **cur, **{n: v[0] for n, v in self.kv[i].items()}})
+                ins.update({"x": x, **cur, **{n: v[0] for n, v in self.kv[i].items() if n in f.inputs}})
                 outs = {**ch["ob"][entry], **{f"{n}_out": b for n, b in nxt.items()}}
                 bs.append(f.bind(ins, outs))
                 x = ch["ob"][entry]["y"]
@@ -800,7 +870,7 @@ class CoreAIQwenBridge(CoreAIQwen):
         if shrink and self.ctx != self.ladder[0]:
             self.resize(self.ladder[0])
 
-    def call(self, ids):
+    def call(self, ids, logits=True):
         T, n, p0 = self.T, len(ids), self.pos
         assert 0 < n <= T
         if not self.fit(p0 + n):
@@ -811,23 +881,22 @@ class CoreAIQwenBridge(CoreAIQwen):
         xw[0, :, 0, :n] = self.emb[ids].T
         self._common(d, p0, n, T)
         entry = f"v8_{self.ctx // 1024}k"
-        self._plan(entry)[2].run()
+        self._plan(entry)[2 if logits else 0].run()   # chunks + head, or the chunks only
         self._flip()
         self._last = entry
         self.stats["calls"] += 1
         self._n, self._prefill = n, False
-        return np.array(self.logits[:n])
+        return np.array(self.logits[:n]) if logits else None
 
     def accept(self, k: int):
         assert 0 <= k <= self._n
         if k:
             for i, ch in enumerate(self.chunks):
-                ow = ch["ow"][self._last]
-                append_rows(self.kv[i], ow, ch["att_j"], self.pos, k, self.kv_cache_dtype, self.keys_t)
+                self._append(i, ch["ow"][self._last], ch, self.pos, k)
         self.pending, self.pos = k, self.pos + k
         self.hi = max(self.hi, self.pos)
 
-    def prefill_block(self, ids):
+    def prefill_block(self, ids, logits=True):
         n, p0 = len(ids), self.pos
         if not self.fit(p0 + n):
             raise ValueError(f"{p0 + n} positions exceed the largest context {self.ladder[-1]}")
@@ -849,19 +918,19 @@ class CoreAIQwenBridge(CoreAIQwen):
         chunks, head, _ = self._plan(entry)
         chunks.run()
         self._flip()
-        hx = self.inp["hx"][1]
-        hx[:] = 0
-        hx[0, :, 0, 0] = self.chunks[-1]["ow"][entry]["y"][0, :, 0, n - 1]
-        head.run()
+        if logits:  # the head (about 6 ms on M6) only when the caller reads this block's logits
+            hx = self.inp["hx"][1]
+            hx[:] = 0
+            hx[0, :, 0, 0] = self.chunks[-1]["ow"][entry]["y"][0, :, 0, n - 1]
+            head.run()
         for i, ch in enumerate(self.chunks):
-            ow = ch["ow"][entry]
-            append_rows(self.kv[i], ow, ch["att_j"], p0, n, self.kv_cache_dtype, self.keys_t)
+            self._append(i, ch["ow"][entry], ch, p0, n)
         self._last = entry
         self.pending, self.pos, self._nP = 0, p0 + n, n
         self.hi = max(self.hi, self.pos)
         self.stats["calls"] += 1
         self._prefill = True
-        return np.array(self.logits[0])
+        return np.array(self.logits[0]) if logits else None
 
     def _features(self, n):
         taps = {}
