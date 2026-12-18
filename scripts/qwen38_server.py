@@ -14,6 +14,7 @@ position are masked, so only the DeltaNet recurrent / conv states need the snaps
     python qwen38_server.py --hf /path/to/bundle/model --model-dir /path/to/bundle/coreai --ctx 8192
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -31,8 +32,23 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ngram_draft import NgramDrafter, TokenHistory  # noqa: E402
 from ane_compile_mode import detect_soc  # noqa: E402
+from otlp_trace import record_chat_completion  # noqa: E402
 
 MODEL_ID = "qwen38-27b-ane"
+
+
+def conversation_id(messages):
+    """A short stable hash of the first system+user messages (for gen_ai.conversation.id)."""
+    parts = []
+    for m in messages[:4]:
+        role = m.get("role", "")
+        if role in ("system", "user"):
+            c = m.get("content")
+            text = c if isinstance(c, str) else "".join(p.get("text", "") for p in (c or []) if isinstance(p, dict))
+            parts.append(f"{role}:{text}")
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
 # Earlier M6 greedy runs observed 300-700 ms dispatch stalls with gaps under 3 ms.
 # Paired Qwen3.8-27B release-0.2 runs on the current server showed that 1 ms keeps
 # those stalls away while improving decode 2-3%; 0 ms did not improve request time.
@@ -1185,6 +1201,29 @@ def make_handler(engine):
                                      "usage": {"prompt_tokens": len(ids), "completion_tokens": n,
                                                "total_tokens": len(ids) + n,
                                                "prompt_tokens_details": {"cached_tokens": reused}}})
+                # OpenTelemetry: one span per completed chat request (no-op unless OTEL_EXPORTER_OTLP_ENDPOINT is set)
+                try:
+                    session_id = self.headers.get("X-Session-Id") or conversation_id(req.get("messages", []))
+                    spec_accept = engine.accept_rate() if engine.drafter is not None else None
+                    record_chat_completion(
+                        model_id=MODEL_ID,
+                        prompt_tokens=len(ids),
+                        completion_tokens=n,
+                        cached_tokens=reused,
+                        finish_reason=finish,
+                        session_id=session_id,
+                        ttft_s=None,
+                        tokens_per_sec=n / max(dt, 1e-9),
+                        spec_accept_pct=spec_accept,
+                        content=None if os.environ.get("OTEL_RECORD_CONTENT") != "1" else {
+                            "prompt": " ".join(m.get("content", "") for m in req.get("messages", [])[:2]),
+                            "completion": text[:512],
+                        },
+                        start_ns=int(t0 * 1e9),
+                        end_ns=time.time_ns(),
+                    )
+                except Exception:  # noqa: BLE001  tracing must never affect the request
+                    pass
                 t_pre = time.time() - t0 - dt
                 print(f"[{time.strftime('%H:%M:%S')}] prompt {len(ids)} (cached {reused}, prefill "
                       f"{len(ids) - reused} in {t_pre:.1f}s) | gen {n} in {dt:.1f}s ({n / max(dt, 1e-9):.1f} tok/s"
