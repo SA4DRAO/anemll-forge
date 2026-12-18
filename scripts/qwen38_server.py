@@ -14,9 +14,12 @@ position are masked, so only the DeltaNet recurrent / conv states need the snaps
     python qwen38_server.py --hf /path/to/bundle/model --model-dir /path/to/bundle/coreai --ctx 8192
 """
 import argparse
+import hashlib
 import json
 import os
 import re
+import select
+import socket
 import sys
 import threading
 import time
@@ -29,8 +32,23 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ngram_draft import NgramDrafter, TokenHistory  # noqa: E402
 from ane_compile_mode import detect_soc  # noqa: E402
+from otlp_trace import record_chat_completion  # noqa: E402
 
 MODEL_ID = "qwen38-27b-ane"
+
+
+def conversation_id(messages):
+    """A short stable hash of the first system+user messages (for gen_ai.conversation.id)."""
+    parts = []
+    for m in messages[:4]:
+        role = m.get("role", "")
+        if role in ("system", "user"):
+            c = m.get("content")
+            text = c if isinstance(c, str) else "".join(p.get("text", "") for p in (c or []) if isinstance(p, dict))
+            parts.append(f"{role}:{text}")
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
 # Earlier M6 greedy runs observed 300-700 ms dispatch stalls with gaps under 3 ms.
 # Paired Qwen3.8-27B release-0.2 runs on the current server showed that 1 ms keeps
 # those stalls away while improving decode 2-3%; 0 ms did not improve request time.
@@ -286,6 +304,10 @@ class DraftIngestWindows:
             self.drafter.add_context(np.asarray(feats)[keep], positions[keep])
 
 
+class ClientGone(Exception):
+    """The HTTP client closed its connection before the request finished; the work is abandoned."""
+
+
 class PrefillProgress:
     """A progress line for long prompts: done / total, the rate of the last slice and the time left at that rate,
     at most every PREFILL_LOG_S seconds (default 30). The prompt is fed in slices of PREFILL_SLICE tokens (default
@@ -508,11 +530,14 @@ class Engine:
             self._feed_kw = feed is not None and "logits" in inspect.signature(feed).parameters
         return self._feed_kw
 
-    def prefill(self, ids):
+    def prefill(self, ids, cancel=None):
         """Bring the model state to `ids`; returns (logits after the last token, tokens reused).
         The DeltaNet state cannot be rewound, so the state is snapshotted just before the final
         '<|im_start|>assistant' header: the next request re-renders the previous answer in its own way, but
-        everything up to that header is identical and restores from the snapshot."""
+        everything up to that header is identical and restores from the snapshot.
+        `cancel` is polled before each slice; when it returns true the model state is reset and ClientGone raised."""
+        if cancel and cancel():
+            raise ClientGone()
         n = len(self.fed)
         if n and not (len(ids) > n and ids[:n] == self.fed):  # cache miss past the model state: log where and why
             j = next((i for i, (a, b) in enumerate(zip(ids, self.fed)) if a != b), min(len(ids), n))
@@ -558,6 +583,13 @@ class Engine:
         progress = PrefillProgress(len(ids) - reused, reused)
         for cut, key in sorted(cuts) + [(len(ids), None)]:
             while cut > i:  # feed up to the snapshot point in slices (same calls: slices are whole blocks), then snapshot
+                if cancel and cancel():  # the client left: stop feeding; a partial state is not reusable, so drop it
+                    self.model.reset()
+                    if self.drafter is not None:
+                        self.drafter.reset()
+                    self.fed = []
+                    log(f"prefill: client disconnected at {i}/{len(ids)} tok; request abandoned")
+                    raise ClientGone()
                 j = min(cut, i + progress.slice) if progress.slice else cut
                 logits = self._feed(ids[i:j], ingest, logits=j == len(ids))  # only the prompt's last logits are used
                 self.fed.extend(ids[i:j])
@@ -716,8 +748,8 @@ class Engine:
             self.decode_live = None  # /health reports idle after every turn, including a failed one
 
     def _generate(self, ids, max_tokens, temp, top_p, top_k, stop, seed, on_text, presence=None, dry=None,
-                 think_budget=0, min_p=0.0):
-        logits, reused = self.prefill(ids)
+                 think_budget=0, min_p=0.0, cancel=None):
+        logits, reused = self.prefill(ids, cancel)
         self.think_forced, self.think_n = 0, None
         decode_started = time.perf_counter()
         t_gen, out, text, finish = time.time(), [], "", "length"
@@ -1042,6 +1074,14 @@ def make_handler(engine):
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
+        def client_gone(self):
+            """True once the peer has closed its end (the request body was fully read, so readable means EOF)."""
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except OSError:
+                return True
+
         def do_POST(self):
             if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
                 return self._json(404, {"error": {"message": "not found"}})
@@ -1144,7 +1184,7 @@ def make_handler(engine):
                                 return False
                         text, finish, n, reused, dt = engine.generate(ids, max_tokens, temp, top_p, top_k, stop,
                                                                       req.get("seed"), on_text, presence, dry, budget,
-                                                                      min_p)
+                                                                      min_p, self.client_gone)
                         tail = splitter.feed("", final=True)
                         if tail:
                             emit(tail)
@@ -1166,7 +1206,7 @@ def make_handler(engine):
                             emit({}, usage=usage)
                         self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError):
+                    except (BrokenPipeError, ConnectionResetError, ClientGone):
                         return
                 else:
                     text, finish, n, reused, dt = engine.generate(ids, max_tokens, temp, top_p, top_k, stop,
@@ -1190,6 +1230,29 @@ def make_handler(engine):
                                                "prompt_tokens_details": {"cached_tokens": reused}}})
                 if not background:
                     engine.last_foreground = time.time()
+                # OpenTelemetry: one span per completed chat request (no-op unless OTEL_EXPORTER_OTLP_ENDPOINT is set)
+                try:
+                    session_id = self.headers.get("X-Session-Id") or conversation_id(req.get("messages", []))
+                    spec_accept = engine.accept_rate() if engine.drafter is not None else None
+                    record_chat_completion(
+                        model_id=MODEL_ID,
+                        prompt_tokens=len(ids),
+                        completion_tokens=n,
+                        cached_tokens=reused,
+                        finish_reason=finish,
+                        session_id=session_id,
+                        ttft_s=None,
+                        tokens_per_sec=n / max(dt, 1e-9),
+                        spec_accept_pct=spec_accept,
+                        content=None if os.environ.get("OTEL_RECORD_CONTENT") != "1" else {
+                            "prompt": " ".join(m.get("content", "") for m in req.get("messages", [])[:2]),
+                            "completion": text[:512],
+                        },
+                        start_ns=int(t0 * 1e9),
+                        end_ns=time.time_ns(),
+                    )
+                except Exception:  # noqa: BLE001  tracing must never affect the request
+                    pass
                 t_pre = time.time() - t0 - dt
                 print(f"[{time.strftime('%H:%M:%S')}] prompt {len(ids)} (cached {reused}, prefill "
                       f"{len(ids) - reused} in {t_pre:.1f}s) | gen {n} in {dt:.1f}s ({n / max(dt, 1e-9):.1f} tok/s"

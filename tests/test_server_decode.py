@@ -223,7 +223,7 @@ def engine(ngram):
     e.tok = ByteTokenizer([bytes([65 + i]) for i in range(V)])
     e.a = types.SimpleNamespace(presence=0.0, dry=0.0, dry_base=1.75, dry_allowed=8, loop_guard=0, loop_span=1536)
 
-    def prefill(ids):
+    def prefill(ids, cancel=None):
         e.fed = list(ids)
         e.model.pos = len(ids)
         lg = np.zeros(V, np.float16)
