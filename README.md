@@ -306,6 +306,29 @@ summary ran to 14.7K tokens (422 s), so the next compaction comes sooner. The lo
 `thinking off (context-summary request; --summary-think keeps thinking)` for each such request; `--summary-think`
 (wrapper: `SUMMARY_THINK=1`) restores the client's setting.
 
+### OpenTelemetry tracing
+
+The server can emit OpenTelemetry traces for each completed chat request to a Remi/OTLP backend. Set
+`OTEL_EXPORTER_OTLP_ENDPOINT` to the collector's base URL (for example `http://127.0.0.1:4318`); spans are POSTed
+to `{endpoint}/v1/traces`. Without this variable the exporter is a complete no-op.
+
+Environment variables:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (no tracing) | Collector base URL; spans go to `{endpoint}/v1/traces` |
+| `OTEL_EXPORTER_OTLP_HEADERS` | none | Comma-separated `k=v` headers sent with each export (for example `x-api-key=...`) |
+| `OTEL_SERVICE_NAME` | `forge-qwen` | Resource `service.name` on every span |
+| `OTEL_RECORD_CONTENT` | unset | Set to `1` to include prompt and completion text (`gen_ai.prompt`, `gen_ai.completion`) in spans |
+
+Each completed `/v1/chat/completions` request emits one CLIENT span named `chat qwen38-27b-ane` with attributes
+`gen_ai.system=anemll`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`,
+`gen_ai.usage.cache_read_input_tokens`, `gen_ai.response.finish_reasons`, `gen_ai.server.tokens_per_second`,
+and `gen_ai.speculative_decoding.acceptance_rate` (when speculative decoding is active). The conversation ID is the
+request header `X-Session-Id` when present, otherwise a short stable hash of the first system and user messages.
+The exporter uses a bounded queue and a background daemon thread; it drops spans when the queue is full and never
+blocks or raises into request handling.
+
 ## 5. Apply the Pi configuration patches
 
 The supplied Pi changes configure the local provider, Qwen thinking/tool replay, sampling, and 16K context compaction. **Pi 0.87.1 already supports these settings; no Pi source-code patch is required for this version.** Install that version into a dedicated directory:
