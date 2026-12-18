@@ -58,8 +58,32 @@ def prefill_groups(manifest):
     return ("prefill " + ", ".join(words)) if words else "no prefill entries"
 
 
+def target_entry_names(manifest):
+    """The canonical entries the runtime calls: v8_<ctx> verify at every context, p<rows>_<ctx> prefill."""
+    names = {f"v8_{c // 1024}k" for c in manifest.get("ctxs", [])}
+    names.update(f"p{r}_{c // 1024}k" for c, r in prefill_rows(manifest).items())
+    return names
+
+
+def alias_entries(manifest, chunk):
+    """Shared-package builds (the V8 hybrid build, research/v8_prefill/v8/dec8_srv_manifest.py): each 8-layer package
+    holds two logical 4-layer chunks, and chunk["alias"] maps canonical names onto that group's physical functions
+    (v8_16k -> g1_v8_16k). The runtime takes only its target entries; the package's V8 entries (ffn_/mix_/t8_/dv*)
+    stay unused, so the same Core AI packages serve ANE-only and hybrid."""
+    alias, name = chunk["alias"], chunk.get("file", "chunk")
+    if not isinstance(alias, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in alias.items()):
+        raise ValueError(f"Invalid alias entry map for {name}")
+    required = target_entry_names(manifest)
+    missing = sorted(required - set(alias))
+    if missing:
+        raise ValueError(f"Incomplete alias entry map for {name}: missing {', '.join(missing)}")
+    return {k: alias[k] for k in sorted(required)}
+
+
 def cache_entries(manifest, chunk, mode):
     """Map runtime's canonical names onto a selected format's physical functions."""
+    if "alias" in chunk:
+        return alias_entries(manifest, chunk)
     if manifest.get("kv_cache", {}).get("format") != "selectable":
         return {name: name for name in chunk["entries"]}
     formats = chunk.get("entries_by_kv", {})
@@ -151,3 +175,50 @@ def append_rows(kv, outputs, attention_indices, position, count, mode, keys_t=Fa
             kv[f"vs{j}"][1][:, position:end] = scales
         else:
             kv[f"v{j}"][1][:, position:end] = values
+
+def seg_starts(seg, n_rows):
+    """Segment start rows for a history of n_rows: seg is the manifest's kv_seg (one size, or a list of sizes)."""
+    sizes = [seg] * (-(-n_rows // seg)) if isinstance(seg, int) else list(seg)
+    starts = [0]
+    for sz in sizes:
+        if starts[-1] >= n_rows:
+            break
+        starts.append(starts[-1] + sz)
+    return starts
+
+
+def seg_locate(seg, position):
+    """(segment index, row in it, rows left in it) of a history position."""
+    if isinstance(seg, int):
+        i, r = divmod(position, seg)
+        return i, r, seg - r
+    start = 0
+    for i, sz in enumerate(seg):
+        if position < start + sz:
+            return i, position - start, start + sz - position
+        start += sz
+    raise ValueError(f"position {position} is past the last segment of {seg}")
+
+
+def append_rows_seg(kv, outputs, attention_indices, position, count, mode, seg, keys_t=False):
+    """append_rows for a segmented history (build manifest kv_seg: one size or a list of sizes): buffers k<j>_<i>,
+    v<j>_<i>, ks<j>_<i>, vs<j>_<i>; seg_locate maps a position to its segment and row. The rows are quantized exactly as
+    append_rows does (per token and head, so splitting them at a segment boundary changes nothing)."""
+    if not count:
+        return
+    for j in attention_indices:
+        keys = outputs[f"k{j}_new"][:, :count]
+        values = outputs[f"v{j}_new"][:, :count]
+        kc, ksc = quantize_values(keys) if mode == "kv8" else (keys, None)
+        vc, vsc = quantize_values(values) if mode in INT8_LAYOUTS else (values, None)
+        off = 0
+        while off < count:
+            i, r, left = seg_locate(seg, position + off)
+            m = min(count - off, left)
+            put_rows(kv[f"k{j}_{i}"][1], kc[:, off:off + m], r, m, keys_t)
+            if ksc is not None:
+                kv[f"ks{j}_{i}"][1][:, r:r + m] = ksc[:, off:off + m]
+            kv[f"v{j}_{i}"][1][:, r:r + m] = vc[:, off:off + m]
+            if vsc is not None:
+                kv[f"vs{j}_{i}"][1][:, r:r + m] = vsc[:, off:off + m]
+            off += m
