@@ -29,11 +29,13 @@ class Ck:
 
     def __init__(self, d: Path = MUSE_INT4):
         from safetensors import safe_open
-        self.d = d
-        self.cfg = json.loads((d / "config.json").read_text())["text_config"]
+        self.d = d = Path(d)
+        c = json.loads((d / "config.json").read_text())
+        self.cfg = c.get("text_config", c)
         wm = json.loads((d / "model.safetensors.index.json").read_text())["weight_map"]
         self.where = wm
         self.files = {f: safe_open(str(d / f), "pt") for f in sorted(set(wm.values())) if (d / f).exists()}
+        self.names = set(wm)
 
     def raw(self, name: str) -> np.ndarray:
         t = self.files[self.where[name]].get_tensor(name)

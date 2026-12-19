@@ -165,24 +165,30 @@ class Layer(nn.Module):
         return x, kt, vt
 
 
+TAPS = (1, 13, 25, 37, 49)   # DFlash-2 drafter features: residual after these layers (0-based)
+
+
 class Entry(nn.Module):
     def __init__(self, layers: nn.ModuleList, T: int, ctx: int):
         super().__init__()
         self.layers, self.T, self.ctx = layers, T, ctx
         self.W = CFG["sliding_window"]
+        self.taps = [j for j, l in enumerate(layers) if l.i in TAPS]
 
     def input_names(self):
         return ["x", "cos", "sin", "mask_s", "mask_f"] + [f"{s}{j}" for j in range(len(self.layers)) for s in "kv"]
 
     def output_names(self):
-        return ["y"] + [f"{s}n{j}" for j in range(len(self.layers)) for s in "kv"]
+        return ["y"] + [f"{s}n{j}" for j in range(len(self.layers)) for s in "kv"] + [f"tap{j}" for j in self.taps]
 
     def forward(self, x, cos, sin, mask_s, mask_f, *kv):
-        outs = []
+        outs, taps = [], []
         for j, layer in enumerate(self.layers):
             x, kt, vt = layer(x, cos, sin, mask_s if layer.sliding else mask_f, kv[2 * j], kv[2 * j + 1])
             outs += [kt, vt]
-        return (x, *outs)
+            if j in self.taps:
+                taps.append(x * 1)
+        return (x, *outs, *taps)
 
     def example(self):
         T, hd, nkv = self.T, CFG["head_dim"], CFG["num_key_value_heads"]
@@ -195,10 +201,13 @@ class Entry(nn.Module):
 
 
 class Head(nn.Module):
-    def __init__(self, ck: Ck, T: int):
+    """raw=True: lm_head(norm(x)) only (the DFlash-2 drafter's selector reads raw logits, as llama.cpp with Meta's
+    drafter GGUF); else with the output multiplier and the tanh softcap (the target's logits)."""
+    def __init__(self, ck: Ck, T: int, raw: bool = False, normw=None):
         super().__init__()
-        self.T = T
-        self.register_buffer("normw", torch.from_numpy(ck.raw(PFX + "norm.weight").astype(np.float16)).view(1, -1, 1, 1))
+        self.T, self.raw = T, raw
+        nw = ck.raw(PFX + "norm.weight") if normw is None else normw
+        self.register_buffer("normw", torch.from_numpy(nw.astype(np.float16)).view(1, -1, 1, 1))
         q, sc, off = ck.quant("lm_head")
         v = self.vocab = q.shape[0]
         step = -(-v // (HEAD_PARTS * 512)) * 512        # parts of whole 512-row QLin pieces: pad the vocab
@@ -211,9 +220,9 @@ class Head(nn.Module):
         self.cap = float(CFG["final_logit_softcapping"])
 
     def forward(self, x):
-        h = rms_c(x, self.normw, float(CFG["rms_norm_eps"]))
+        h = x if self.raw else rms_c(x, self.normw, float(CFG["rms_norm_eps"]))   # raw: x is already normed
         lg = torch.cat([p(h).reshape(-1, self.T).transpose(0, 1) for p in self.parts], 1)[:, :self.vocab]
-        return torch.tanh(lg * self.mult) * self.cap
+        return lg if self.raw else torch.tanh(lg * self.mult) * self.cap
 
     def example(self):
         return (torch.zeros(1, CFG["hidden_size"], 1, self.T, dtype=torch.float16),)
@@ -275,7 +284,7 @@ def build_chunk(ck, layers, ctx, rows, name=None):
     mb = save_program(entries, OUT / f"{name}.aimodel")
     print(f"chunk {layers[0]}-{layers[-1]} in {time.time() - t0:.0f}s", flush=True)
     return {"file": f"{name}.aimodel", "layers": [layers[0], layers[-1]], "sliding": [m.sliding for m in mods],
-            "entries": [x[0] for x in entries], "mb": round(mb)}
+            "entries": [x[0] for x in entries], "taps": entries[0][1].taps, "mb": round(mb)}
 
 
 def build_head(ck, rows):
@@ -285,6 +294,8 @@ def build_head(ck, rows):
     for T in rows:
         h = Head(ck, T).eval().to(torch.float16)
         entries.append((f"t{T}", h, ["x"], ["logits"]))
+    hr = Head(ck, 16, raw=True).eval().to(torch.float16)   # drafter rows (drafter-normed hidden in, raw logits out)
+    entries.append(("r16", hr, ["x"], ["logits"]))
     mb = save_program(entries, OUT / "head.aimodel")
     print(f"head in {time.time() - t0:.0f}s", flush=True)
     return {"file": "head.aimodel", "entries": [x[0] for x in entries], "mb": round(mb)}

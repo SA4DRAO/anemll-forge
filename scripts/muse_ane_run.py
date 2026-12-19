@@ -28,49 +28,56 @@ NEG = -1e4
 
 
 class Engine:
-    def __init__(self, T=8, max_chunks=None, head=True):
+    """Ts: the row counts to bind (each a function t<T> of every chunk / the head); all share the KV caches."""
+
+    def __init__(self, T=8, max_chunks=None, head=True, Ts=None):
         import coreai_bridge as B
         self.B = B
         self.meta = json.loads((OUT / "muse_build.json").read_text())
         self.ck = Ck()
         c = self.c = self.ck.cfg
-        self.T, self.ctx, self.W = T, self.meta["ctx"], c["sliding_window"]
+        self.Ts = list(Ts or [T])
+        self.T, self.ctx, self.W = self.Ts[0], self.meta["ctx"], c["sliding_window"]
         self.nkv, self.hd, self.hid = c["num_key_value_heads"], c["head_dim"], c["hidden_size"]
         chunks = sorted(self.meta["chunks"].values(), key=lambda i: i["layers"][0])
         if max_chunks:
             chunks = chunks[:max_chunks]
         self.chunks = chunks
         t0 = time.time()
-        self.fns, self.binds, self.kv = [], [], []   # kv: per layer (k_in, v_in, k_out, v_out, sliding)
-        shared = None
-        prev_y = None
-        for info in chunks:
-            m = B.Model(OUT / info["file"], compute="ane")
-            f = m.function(f"t{T}")
-            self.fns.append((m, f))
-            if shared is None:
-                shared = {n: f.buffer("input", n) for n in ("x", "cos", "sin", "mask_s", "mask_f")}
-                self.inp = shared
-            ins = dict(shared)
-            if prev_y is not None:
-                ins["x"] = prev_y
-            outs = {"y": f.buffer("output", "y")}
-            for j, sl in enumerate(info["sliding"]):
-                ins[f"k{j}"], ins[f"v{j}"] = f.buffer("input", f"k{j}"), f.buffer("input", f"v{j}")
-                outs[f"kn{j}"], outs[f"vn{j}"] = f.buffer("output", f"kn{j}"), f.buffer("output", f"vn{j}")
-                self.kv.append((ins[f"k{j}"], ins[f"v{j}"], outs[f"kn{j}"], outs[f"vn{j}"], sl))
-            self.binds.append(f.bind(ins, outs))
-            prev_y = outs["y"]
-        self.y = prev_y
-        if head and "head" in self.meta and not max_chunks:
-            m = B.Model(OUT / self.meta["head"]["file"], compute="ane")
-            f = m.function(f"t{T}")
-            self.fns.append((m, f))
-            self.logits = f.buffer("output", "logits")
-            self.binds.append(f.bind({"x": prev_y}, {"logits": self.logits}))
-        else:
-            self.logits = None
-        self.plan = B.Plan(self.binds)
+        models = [B.Model(OUT / i["file"], compute="ane") for i in chunks]
+        hm = B.Model(OUT / self.meta["head"]["file"], compute="ane") if head and "head" in self.meta and not max_chunks else None
+        self.models = models + ([hm] if hm else [])
+        self.kv = []          # per layer (k_in, v_in, sliding) shared by every T
+        self.v = {}           # T -> dict(inp, kvout, taps, y, logits, plan)
+        for T in self.Ts:
+            shared, prev_y, binds, kvout, taps = None, None, [], [], []
+            for ci, (info, m) in enumerate(zip(chunks, models)):
+                f = m.function(f"t{T}")
+                if shared is None:
+                    shared = {n: f.buffer("input", n) for n in ("x", "cos", "sin", "mask_s", "mask_f")}
+                ins = dict(shared)
+                if prev_y is not None:
+                    ins["x"] = prev_y
+                outs = {"y": f.buffer("output", "y")}
+                for j, sl in enumerate(info["sliding"]):
+                    li = sum(len(c_["sliding"]) for c_ in chunks[:ci]) + j
+                    if len(self.kv) <= li:
+                        self.kv.append((f.buffer("input", f"k{j}"), f.buffer("input", f"v{j}"), sl))
+                    ins[f"k{j}"], ins[f"v{j}"] = self.kv[li][0], self.kv[li][1]
+                    outs[f"kn{j}"], outs[f"vn{j}"] = f.buffer("output", f"kn{j}"), f.buffer("output", f"vn{j}")
+                    kvout.append((outs[f"kn{j}"], outs[f"vn{j}"]))
+                for j in info.get("taps", []):
+                    outs[f"tap{j}"] = f.buffer("output", f"tap{j}")
+                    taps.append(outs[f"tap{j}"])
+                binds.append(f.bind(ins, outs))
+                prev_y = outs["y"]
+            logits = None
+            if hm is not None:
+                f = hm.function(f"t{T}")
+                logits = f.buffer("output", "logits")
+                binds.append(f.bind({"x": prev_y}, {"logits": logits}))
+            self.v[T] = dict(inp=shared, kvout=kvout, taps=taps, y=prev_y, logits=logits, plan=B.Plan(binds))
+        self.inp, self.y, self.logits, self.plan = (self.v[self.T][k] for k in ("inp", "y", "logits", "plan"))
         eq, es, eo = self.ck.quant(PFX + "embed_tokens")      # kept in RAM: one row dequantized per token
         self.emb = (eq, es.astype(np.float32), eo.astype(np.float32))
         self.t_run = 0.0
@@ -78,49 +85,65 @@ class Engine:
         self.reset()
 
     def reset(self):
-        for k, v, *_ in self.kv:
+        for k, v, _ in self.kv:
             k.np[...] = 0
             v.np[...] = 0
         self.pos = 0
         self.slot_pos = np.full(self.W, -10 ** 9)   # position held by each sliding ring slot
 
-    def step(self, toks):
-        """Run up to T tokens at positions pos.. ; commit their K / V; return logits (n, vocab) or None."""
-        T, n, P = self.T, len(toks), self.pos
-        assert 0 < n <= T and P + n <= self.ctx
+    def embed_raw(self, toks):
         eq, es, eo = self.emb
         r = np.asarray(toks)
-        e = ((eq[r].reshape(n, -1, 256).astype(np.float32) + eo[r][..., None]) * es[r][..., None]).reshape(n, -1)
+        n = len(r)
+        return ((eq[r].reshape(n, -1, 256).astype(np.float32) + eo[r][..., None]) * es[r][..., None]).reshape(n, -1)
+
+    def step(self, toks, commit=None, T=None, want_taps=False):
+        """Run len(toks) <= T tokens at positions pos.. ; commit the first `commit` rows' K / V (default all) and
+        advance pos by that; return logits (n, vocab) (and taps (n, 5 * hid) if want_taps)."""
+        T = T or min(t for t in self.Ts if t >= len(toks))
+        V = self.v[T]
+        n, P = len(toks), self.pos
+        commit = n if commit is None else commit
+        assert 0 < n <= T and P + n <= self.ctx
+        e = self.embed_raw(toks)
         e = e / np.sqrt((e * e).mean(-1, keepdims=True) + self.c["rms_norm_eps"])
         x = np.zeros((self.hid, T), np.float32)
         x[:, :n] = e.T
-        self.inp["x"].np[...] = x.reshape(1, self.hid, 1, T)
+        V["inp"]["x"].np[...] = x.reshape(1, self.hid, 1, T)
         pos = np.arange(P, P + T)
         cs, sn = rope_cs(pos, self.hd, self.c["rope_parameters"]["rope_theta"])
-        self.inp["cos"].np[...] = cs.numpy()
-        self.inp["sin"].np[...] = sn.numpy()
+        V["inp"]["cos"].np[...] = cs.numpy()
+        V["inp"]["sin"].np[...] = sn.numpy()
         mf = np.full((T, self.ctx), NEG, np.float32)
         mf[:, :P] = 0
-        self.inp["mask_f"].np[...] = mf
+        V["inp"]["mask_f"].np[...] = mf
         sp = self.slot_pos[None, :]
         ok = (sp >= 0) & (sp < P) & (sp > pos[:, None] - self.W)
-        self.inp["mask_s"].np[...] = np.where(ok, 0, NEG)
+        V["inp"]["mask_s"].np[...] = np.where(ok, 0, NEG)
         t0 = time.perf_counter()
-        self.plan.run()
+        V["plan"].run()
         self.t_run += time.perf_counter() - t0
-        for k, v, kn, vn, sl in self.kv:
-            knew, vnew = np.asarray(kn.np)[:, :n], np.asarray(vn.np)[:, :n]
-            if sl:
-                slots = (P + np.arange(n)) % self.W
-                k.np[:, slots] = knew
-                v.np[:, slots] = vnew
-            else:
-                k.np[:, P:P + n] = knew
-                v.np[:, P:P + n] = vnew
-        if any(sl for *_, sl in self.kv):
+        self.commit(V, commit)
+        lg = None if V["logits"] is None else np.asarray(V["logits"].np, np.float32)[:n]
+        if want_taps:
+            tp = np.concatenate([np.asarray(t.np, np.float32).reshape(self.hid, T)[:, :n].T for t in V["taps"]], 1)
+            return lg, tp
+        return lg
+
+    def commit(self, V, n):
+        P = self.pos
+        if n:
+            for (k, v, sl), (kn, vn) in zip(self.kv, V["kvout"]):
+                knew, vnew = np.asarray(kn.np)[:, :n], np.asarray(vn.np)[:, :n]
+                if sl:
+                    slots = (P + np.arange(n)) % self.W
+                    k.np[:, slots] = knew
+                    v.np[:, slots] = vnew
+                else:
+                    k.np[:, P:P + n] = knew
+                    v.np[:, P:P + n] = vnew
             self.slot_pos[(P + np.arange(n)) % self.W] = P + np.arange(n)
         self.pos += n
-        return None if self.logits is None else np.asarray(self.logits.np, np.float32)[:n]
 
 
 def tokenizer():
@@ -131,12 +154,12 @@ def tokenizer():
 def gen(a):
     tok = tokenizer()
     ids = json.loads(a.ids) if a.ids else tok.encode(a.prompt).ids
-    eng = Engine(T=a.rows)
+    eng = Engine(Ts=sorted({a.rows, a.prefill}))
     print(f"loaded {len(eng.chunks)} chunks + head in {eng.load_s:.1f}s; prompt {len(ids)} tokens", flush=True)
     t0 = time.time()
     lg = None
-    for i in range(0, len(ids), eng.T):
-        lg = eng.step(ids[i:i + eng.T])
+    for i in range(0, len(ids), a.prefill):
+        lg = eng.step(ids[i:i + a.prefill])
     t_pf = time.time() - t0
     out = []
     nxt = int(lg[-1].argmax())
@@ -146,7 +169,7 @@ def gen(a):
         out.append(nxt)
         if nxt in (200001, 200008):
             break
-        lg = eng.step([nxt])
+        lg = eng.step([nxt], T=a.rows)
         nxt = int(lg[-1].argmax())
     t_dec = time.time() - t1
     print(tok.decode(out))
@@ -188,16 +211,174 @@ def bench(a):
     print(json.dumps({"out": str(OUT), "chunks": a.chunks, "rows": a.rows, "ms": round(float(np.median(ts)) * 1e3, 2)}))
 
 
+class Drafter:
+    """The DFlash-2 drafter package (draft / ctx64) + the target head's r16 entry, chained in one plan. Host: the K/V
+    ring (slot = pos % W), cos / sin, masks, and the predecessor-conditioned selector walk."""
+
+    def __init__(self, eng: Engine):
+        B = eng.B
+        self.eng = eng
+        self.meta = json.loads((OUT / "drafter.json").read_text())
+        self.W, self.T, self.R, self.RP = (self.meta[k] for k in ("W", "T", "R", "RP"))
+        self.fs = self.meta["feat_scale"]
+        dck = Ck(Path(os.environ.get("MUSE_DRAFTER", "/Volumes/MacOS External Drive/muse-models/int4-assistant")))
+        c = dck.cfg
+        self.L, self.hd, self.theta = c["num_hidden_layers"], c["head_dim"], c["rope_parameters"]["rope_theta"]
+        self.mask_id, self.topk = c["dflash_config"]["mask_token_id"], c["dflash_config"]["selector_top_k"]
+        self.pc = dck.raw("candidate_selector.predecessor_codebook").astype(np.float32)
+        self.sc = dck.raw("candidate_selector.successor_codebook").astype(np.float32)
+        m = self.model = B.Model(OUT / "drafter.aimodel", compute="ane")
+        f = m.function("draft")
+        ins_d, outs_d = self.meta["entries"]["draft"]["inputs"], self.meta["entries"]["draft"]["outputs"]
+        self.din = {n: f.buffer("input", n) for n in ins_d}
+        self.dout = {n: f.buffer("output", n) for n in outs_d}
+        hf = eng.models[-1].function("r16")
+        self.logits = hf.buffer("output", "logits")
+        self.plan = B.Plan([f.bind(self.din, self.dout), hf.bind({"x": self.dout["hidden"]}, {"logits": self.logits})])
+        g = m.function("ctx64")
+        self.cin = {n: g.buffer("input", n) for n in ("feat", "ctx_cos", "ctx_sin")}
+        self.cout = {n: g.buffer("output", n) for n in self.meta["entries"]["ctx64"]["outputs"]}
+        self.cplan = B.Plan([g.bind(self.cin, self.cout)])
+        self.t_run = 0.0
+        self.reset()
+
+    def reset(self):
+        for i in range(self.L):
+            self.din[f"kc{i}"].np[...] = 0
+            self.din[f"vc{i}"].np[...] = 0
+        self.slot_pos = np.full(self.W, -10 ** 9)
+        self.pending = None   # (feats (n, F), positions) committed by the target, not yet in the ring
+
+    def _write(self, outs, pos):
+        slots = np.asarray(pos) % self.W
+        n = len(pos)
+        for i in range(self.L):
+            self.din[f"kc{i}"].np[:, slots] = np.asarray(outs[f"k_new{i}"].np)[:, :n]
+            self.din[f"vc{i}"].np[:, slots] = np.asarray(outs[f"v_new{i}"].np)[:, :n]
+        self.slot_pos[slots] = pos
+
+    def add_context(self, feats, pos):
+        """Queue target features (n, F) at absolute positions; > R rows go through ctx64 now."""
+        feats, pos = np.asarray(feats, np.float32), np.asarray(pos)
+        if len(pos) > self.W:
+            feats, pos = feats[-self.W:], pos[-self.W:]
+        if self.pending is not None:
+            feats, pos = np.concatenate([self.pending[0], feats]), np.concatenate([self.pending[1], pos])
+            self.pending = None
+        while len(pos) > self.R:
+            n = min(self.RP, len(pos))
+            x = np.zeros((feats.shape[1], self.RP), np.float32)
+            x[:, :n] = feats[:n].T * self.fs
+            self.cin["feat"].np[...] = x.reshape(1, -1, 1, self.RP)
+            cs, sn = rope_cs(np.arange(pos[0], pos[0] + self.RP), self.hd, self.theta)
+            self.cin["ctx_cos"].np[...], self.cin["ctx_sin"].np[...] = cs.numpy(), sn.numpy()
+            t0 = time.perf_counter()
+            self.cplan.run()
+            self.t_run += time.perf_counter() - t0
+            self._write(self.cout, pos[:n])
+            feats, pos = feats[n:], pos[n:]
+        if len(pos):
+            self.pending = (feats, pos)
+
+    def propose(self, anchor, p0):
+        """Draft T - 1 tokens after `anchor` at position p0 (pending context rows go in with this call)."""
+        T, R, W = self.T, self.R, self.W
+        feats, pos = self.pending if self.pending is not None else (np.zeros((0, self.eng.hid * 5), np.float32), np.zeros(0, int))
+        nr = len(pos)
+        x = np.zeros((feats.shape[1] if nr else self.eng.hid * 5, R), np.float32)
+        x[:, :nr] = feats.T * self.fs
+        self.din["feat"].np[...] = x.reshape(1, -1, 1, R)
+        cpos = np.arange(R) + (pos[0] if nr else p0)
+        cs, sn = rope_cs(cpos, self.hd, self.theta)
+        self.din["ctx_cos"].np[...], self.din["ctx_sin"].np[...] = cs.numpy(), sn.numpy()
+        self.din["anchor"].np[...] = self.eng.embed_raw([anchor]).reshape(1, -1, 1, 1)
+        qpos = np.arange(p0, p0 + T)
+        cs, sn = rope_cs(qpos, self.hd, self.theta)
+        self.din["q_cos"].np[...], self.din["q_sin"].np[...] = cs.numpy(), sn.numpy()
+        sp = self.slot_pos[None, :]
+        ring_ok = (sp >= 0) & (np.abs(qpos[:, None] - sp) < W)
+        new_ok = np.broadcast_to(np.arange(R)[None, :] < nr, (T, R))
+        mask = np.concatenate([np.where(ring_ok, 0, NEG), np.where(new_ok, 0, NEG), np.zeros((T, T))], 1)
+        self.din["mask"].np[...] = mask
+        t0 = time.perf_counter()
+        self.plan.run()
+        self.t_run += time.perf_counter() - t0
+        if nr:
+            self._write(self.dout, pos)
+            self.pending = None
+        lg = np.asarray(self.logits.np, np.float32)[1:T]
+        hp = np.asarray(self.dout["hp"].np, np.float32).reshape(-1, T)[:, 1:T].T
+        cand = np.argpartition(-lg, self.topk, axis=1)[:, :self.topk]
+        unary = np.take_along_axis(lg, cand, 1)
+        prev, out = int(anchor), []
+        for i in range(T - 1):
+            s = unary[i] + self.sc[cand[i]] @ (self.pc[prev] * hp[i])
+            prev = int(cand[i, int(np.argmax(s))])
+            out.append(prev)
+        return out
+
+
+def spec(a):
+    tok = tokenizer()
+    ids = json.loads(a.ids) if a.ids else tok.encode(a.prompt).ids
+    eng = Engine(Ts=[16, 64])
+    dr = Drafter(eng)
+    print(f"loaded in {eng.load_s:.1f}s; prompt {len(ids)} tokens", flush=True)
+    t0 = time.time()
+    lg = None
+    for i in range(0, len(ids), 64):
+        lg, tp = eng.step(ids[i:i + 64], want_taps=True)
+        dr.add_context(tp, np.arange(i, i + len(ids[i:i + 64])))
+    t_pf = time.time() - t0
+    b = int(lg[-1].argmax())
+    out, acc = [], []
+    t1 = time.time()
+    eng.t_run = dr.t_run = 0.0
+    while len(out) < a.n:
+        out.append(b)
+        if b in (200001, 200008):
+            break
+        P = eng.pos
+        if P + 16 > eng.ctx:
+            break
+        d = dr.propose(b, P)
+        lg, tp = eng.step([b] + d, commit=0, want_taps=True)
+        tgt = lg.argmax(1)
+        k = 0
+        while k < 15 and d[k] == tgt[k]:
+            k += 1
+        eng.commit(eng.v[16], k + 1)
+        dr.add_context(tp[:k + 1], np.arange(P, P + k + 1))
+        acc.append(k)
+        stop = False
+        for t in d[:k]:
+            out.append(t)
+            if t in (200001, 200008):
+                stop = True
+                break
+        if stop:
+            break
+        b = int(tgt[k])
+    t_dec = time.time() - t1
+    print(tok.decode(out))
+    print(json.dumps({"prompt_tokens": len(ids), "prefill_s": round(t_pf, 2), "decode_tokens": len(out),
+                      "decode_s": round(t_dec, 2), "decode_tok_s": round(len(out) / t_dec, 2), "cycles": len(acc),
+                      "mean_accepted": round(float(np.mean(acc)), 2), "tokens_per_cycle": round(len(out) / max(len(acc), 1), 2),
+                      "target_ms_per_cycle": round(eng.t_run / max(len(acc), 1) * 1e3, 1),
+                      "drafter_ms_per_cycle": round(dr.t_run / max(len(acc), 1) * 1e3, 1), "ids": out}))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["gen", "check", "bench"])
+    ap.add_argument("cmd", choices=["gen", "check", "bench", "spec"])
     ap.add_argument("--prompt", default="Write a haiku about the ocean.")
     ap.add_argument("--ids", default=None, help="JSON list of prompt token ids (instead of --prompt)")
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--rows", type=int, default=8)
     ap.add_argument("--chunks", type=int, default=1)
+    ap.add_argument("--prefill", type=int, default=64, help="rows per prefill call (a built entry)")
     a = ap.parse_args()
-    {"gen": gen, "check": check, "bench": bench}[a.cmd](a)
+    {"gen": gen, "check": check, "bench": bench, "spec": spec}[a.cmd](a)
 
 
 if __name__ == "__main__":
