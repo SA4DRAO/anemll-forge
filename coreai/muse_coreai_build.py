@@ -1,0 +1,320 @@
+"""Core AI (ANE) build of Muse Glimmer 1.5 30B (text) from Meta's packed INT4 checkpoint, weights kept exact.
+
+Meta's INT4 (w = (q + offset) * scale per (row, 256-input block)) does not reach the ANE as Core AI's own blockwise
+INT4 or as per-block LUTs (both land on the GPU: coreai/probes/muse_int4_probe.py). It does as QLin: one grouped 1x1
+conv over the K/256 input blocks whose weights are the integer codes q - 8 (a per-tensor LUT {-8..7}, stored exactly
+at 4 bits), times the per-(block, row) scale, summed over blocks, plus the offset term scale * (offset + 8) applied to
+the per-block input sums. Same values as Meta's dequant, in fp16.
+
+Layers follow scripts/muse_ref.py (llama.cpp muse-glimmer.cpp). A chunk holds 4 layers (3 sliding + 1 full: the
+model's own period) and has one entry per row count T:
+  inputs   x (1, hid, 1, T), cos / sin (T, 128), mask_s (T, W) over the sliding ring, mask_f (T, CTX) over the full
+           cache, then per layer j: k<j> / v<j> (nkv, L, hd) with L = W (sliding) or CTX (full)
+  outputs  y (1, hid, 1, T), per layer kn<j> / vn<j> (nkv, T, hd): the host writes the committed rows into its caches
+The head: final RMSNorm + lm_head (INT4, in parts) + output multiplier + tanh softcap -> logits (T, vocab).
+    .venv-convert/bin/python coreai/muse_coreai_build.py chunk 0-3 [--ctx 4096] [--rows 8]
+    .venv-convert/bin/python coreai/muse_coreai_build.py head
+    .venv-convert/bin/python coreai/muse_coreai_build.py all
+Env: MUSE_INT4 (checkpoint), MUSE_OUT (default: external SSD muse-models/coreai)."""
+from __future__ import annotations
+
+import argparse
+import gc
+import hashlib
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from muse_ref import Ck, PFX  # noqa: E402
+
+OUT = Path(os.environ.get("MUSE_OUT", "/Volumes/MacOS External Drive/muse-models/coreai"))
+HEAD_PARTS = int(os.environ.get("HEAD_PARTS", "8"))
+ATT_BLOCK = int(os.environ.get("ATT_BLOCK", "2048"))
+QLIN_SPLIT = int(os.environ.get("QLIN_SPLIT", "1"))   # output-row parts per QLin (if one grouped conv is too wide)
+KNOWN: dict[str, tuple[np.ndarray, np.ndarray]] = {}   # sha1(fp16 weight) -> (lut (16, 1), idx)
+CFG: dict = {}
+
+
+def wkey(a) -> str:
+    a = a.detach().cpu().numpy() if isinstance(a, torch.Tensor) else a
+    return hashlib.sha1(np.ascontiguousarray(a, np.float16).tobytes()).hexdigest()
+
+
+class QLin(nn.Module):
+    """Exact Meta INT4 linear (cout, cin) on (1, cin, 1, T) -> (1, cout, 1, T); see the module docstring."""
+
+    def __init__(self, q: np.ndarray, sc: np.ndarray, off: np.ndarray, split: int = 1):
+        super().__init__()
+        cout, cin = q.shape
+        nb = cin // 256
+        self.nb, self.cout = nb, cout
+        edges = np.linspace(0, cout, split + 1).astype(int)
+        self.parts = nn.ModuleList()
+        self.sizes = []
+        lut = np.arange(-8, 8, dtype=np.float16).reshape(16, 1)
+        for a, b in zip(edges[:-1], edges[1:]):
+            n = b - a
+            qi = (q[a:b].astype(np.int16) - 8).reshape(n, nb, 256).transpose(1, 0, 2).reshape(nb * n, 256)
+            w = qi.astype(np.float16)
+            KNOWN[wkey(w)] = (lut, (qi + 8).astype(np.uint8))
+            c = nn.Conv2d(cin, nb * n, 1, groups=nb, bias=False)
+            c.weight = nn.Parameter(torch.from_numpy(w).view(nb * n, 256, 1, 1), requires_grad=False)
+            self.parts.append(c)
+            self.sizes.append(n)
+            self.register_buffer(f"sc{len(self.sizes) - 1}", torch.from_numpy(sc[a:b].T.copy().astype(np.float16)).view(1, nb, n, 1))
+        ow = (sc.astype(np.float32) * (off.astype(np.float32) + 8)).astype(np.float16)   # (cout, nb), stays fp16
+        self.oc = nn.Conv2d(nb, cout, 1, bias=False)
+        self.oc.weight = nn.Parameter(torch.from_numpy(ow).view(cout, nb, 1, 1), requires_grad=False)
+
+    def forward(self, x):
+        t = x.shape[-1]
+        ys = [(c(x).view(1, self.nb, n, t) * getattr(self, f"sc{i}")).sum(1) for i, (c, n) in enumerate(zip(self.parts, self.sizes))]
+        y = (ys[0] if len(ys) == 1 else torch.cat(ys, 1)).view(1, self.cout, 1, t)
+        bsum = x.view(1, self.nb, 256, t).sum(2).view(1, self.nb, 1, t)
+        return y + self.oc(bsum)
+
+
+def rms_c(x, w, eps):
+    """Scale-free RMSNorm over channels of (1, C, 1, T): x / max|x| keeps the squares in [0, 1] in fp16."""
+    m = x.abs().amax(1, keepdim=True).clamp_min(1e-3)
+    xs = x / m
+    return xs * torch.rsqrt((xs * xs).mean(1, keepdim=True) + eps / (m * m)) * w
+
+
+def rms_last(x, eps):
+    m = x.abs().amax(-1, keepdim=True).clamp_min(1e-3)
+    xs = x / m
+    return xs * torch.rsqrt((xs * xs).mean(-1, keepdim=True) + eps / (m * m))
+
+
+def silu(x):  # tanh form (the ANE's native silu has ~1e-3 absolute error near 0)
+    return x * 0.5 * (1 + torch.tanh(x * 0.5))
+
+
+class Layer(nn.Module):
+    def __init__(self, ck: Ck, i: int):
+        super().__init__()
+        c = CFG
+        p = f"{PFX}layers.{i}."
+        self.i, self.sliding = i, c["layer_types"][i] == "sliding_attention"
+        Q = lambda m, s=1: QLin(*ck.quant(p + m), split=s)
+        self.q, self.k, self.v, self.g, self.o = (Q(f"self_attn.{m}_proj") for m in ("q", "k", "v", "gate", "o"))
+        self.gate, self.up, self.down = (Q(f"mlp.{m}_proj", QLIN_SPLIT) for m in ("gate", "up", "down"))
+        for m in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"):
+            w = (1 + ck.raw(p + m + ".weight").astype(np.float32)).astype(np.float16)
+            self.register_buffer(m.split("_")[0] + "_" + m.split("_")[1][:4], torch.from_numpy(w).view(1, -1, 1, 1))
+        self.nh, self.nkv, self.hd = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
+        self.qs, self.eps, self.peps = float(c["qk_scale_factor"]), float(c["rms_norm_eps"]), float(c["post_norm_eps"])
+
+    def attend(self, qg, kt, vt, kh, vh, mask, T):
+        """qg (nkv, G*T, hd) rows (g, t); block kt / vt (nkv, T, hd); history kh / vh (nkv, L, hd); mask (T, L).
+        Exact softmax over [history | block]: one global max, then exp(s - m) per ATT_BLOCK history slice."""
+        G = self.nh // self.nkv
+        scale = self.hd ** -0.5
+        causal = (1 - torch.tril(torch.ones(T, T, dtype=torch.float16))) * -1e4
+        s_b = (qg @ kt.transpose(1, 2)) * scale + causal.repeat(G, 1)
+        L = kh.shape[1]
+        spans = [(a, min(a + ATT_BLOCK, L)) for a in range(0, L, ATT_BLOCK)]
+        s_h = [(qg @ kh[:, a:b].transpose(1, 2)) * scale + mask[:, a:b].repeat(G, 1) for a, b in spans]
+        m = s_b.amax(-1, keepdim=True)
+        for s in s_h:
+            m = torch.maximum(m, s.amax(-1, keepdim=True))
+        e = torch.exp(s_b - m)
+        num, den = e @ vt, e.sum(-1, keepdim=True)
+        for (a, b), s in zip(spans, s_h):
+            e = torch.exp(s - m)
+            num = num + e @ vh[:, a:b]
+            den = den + e.sum(-1, keepdim=True)
+        return num / den
+
+    def forward(self, x, cos, sin, mask, kh, vh):
+        T = x.shape[-1]
+        nh, nkv, hd = self.nh, self.nkv, self.hd
+        G = nh // nkv
+        h = rms_c(x, self.input_laye, self.eps)
+        tm = lambda y, c: y.reshape(c, T).transpose(0, 1)
+        q = rms_last(tm(self.q(h), nh * hd).reshape(T, nh, hd), self.eps) * self.qs
+        k = rms_last(tm(self.k(h), nkv * hd).reshape(T, nkv, hd), self.eps)
+        v = tm(self.v(h), nkv * hd).reshape(T, nkv, hd)
+        if self.sliding:
+            c3, s3 = cos.reshape(T, 1, hd), sin.reshape(T, 1, hd)
+            rot = lambda t: torch.cat([-t[..., hd // 2:], t[..., :hd // 2]], -1)
+            q, k = q * c3 + rot(q) * s3, k * c3 + rot(k) * s3
+        kt, vt = k.permute(1, 0, 2), v.permute(1, 0, 2)                                  # (nkv, T, hd)
+        qg = q.reshape(T, nkv, G, hd).permute(1, 2, 0, 3).reshape(nkv, G * T, hd)
+        o = self.attend(qg, kt, vt, kh, vh, mask, T)                                     # (nkv, G*T, hd)
+        o = o.reshape(nkv, G, T, hd).permute(2, 0, 1, 3).reshape(T, nh * hd)
+        o = o.transpose(0, 1).reshape(1, nh * hd, 1, T)
+        o = o * torch.sigmoid(self.g(h))
+        x = x + rms_c(self.o(o), self.post_atte, self.peps)
+        h2 = rms_c(x, self.pre_feed, self.eps)
+        a = silu(self.gate(h2)) * self.up(h2)
+        x = x + rms_c(self.down(a), self.post_feed, self.peps)
+        return x, kt, vt
+
+
+class Entry(nn.Module):
+    def __init__(self, layers: nn.ModuleList, T: int, ctx: int):
+        super().__init__()
+        self.layers, self.T, self.ctx = layers, T, ctx
+        self.W = CFG["sliding_window"]
+
+    def input_names(self):
+        return ["x", "cos", "sin", "mask_s", "mask_f"] + [f"{s}{j}" for j in range(len(self.layers)) for s in "kv"]
+
+    def output_names(self):
+        return ["y"] + [f"{s}n{j}" for j in range(len(self.layers)) for s in "kv"]
+
+    def forward(self, x, cos, sin, mask_s, mask_f, *kv):
+        outs = []
+        for j, layer in enumerate(self.layers):
+            x, kt, vt = layer(x, cos, sin, mask_s if layer.sliding else mask_f, kv[2 * j], kv[2 * j + 1])
+            outs += [kt, vt]
+        return (x, *outs)
+
+    def example(self):
+        T, hd, nkv = self.T, CFG["head_dim"], CFG["num_key_value_heads"]
+        z = lambda *s: torch.zeros(*s, dtype=torch.float16)
+        ex = [z(1, CFG["hidden_size"], 1, T), z(T, hd), z(T, hd), z(T, self.W), z(T, self.ctx)]
+        for layer in self.layers:
+            L = self.W if layer.sliding else self.ctx
+            ex += [z(nkv, L, hd), z(nkv, L, hd)]
+        return tuple(ex)
+
+
+class Head(nn.Module):
+    def __init__(self, ck: Ck, T: int):
+        super().__init__()
+        self.T = T
+        self.register_buffer("normw", torch.from_numpy(ck.raw(PFX + "norm.weight").astype(np.float16)).view(1, -1, 1, 1))
+        q, sc, off = ck.quant("lm_head")
+        v = q.shape[0]
+        step = -(-v // HEAD_PARTS)
+        self.parts = nn.ModuleList(QLin(q[a:a + step], sc[a:a + step], off[a:a + step]) for a in range(0, v, step))
+        self.mult = float(CFG["output_multiplier"]) / float(CFG["final_logit_softcapping"])
+        self.cap = float(CFG["final_logit_softcapping"])
+
+    def forward(self, x):
+        h = rms_c(x, self.normw, float(CFG["rms_norm_eps"]))
+        lg = torch.cat([p(h).reshape(-1, self.T).transpose(0, 1) for p in self.parts], 1)
+        return torch.tanh(lg * self.mult) * self.cap
+
+    def example(self):
+        return (torch.zeros(1, CFG["hidden_size"], 1, self.T, dtype=torch.float16),)
+
+
+def patch_palettizer():
+    """Store the registered weights exactly (their LUT / indices); leave every other weight uncompressed fp16."""
+    from coreai_opt.coreai_utils._utils.palettize_utils import LutParams
+    from coreai_opt.coreai_utils.passes import weight_palettization as wp
+    if getattr(wp, "_muse_patched", False):
+        return
+
+    def compress(original_data, mode, *args, **kwargs):
+        known = KNOWN.get(wkey(original_data))
+        if known is None:
+            return None
+        lut, idx = known
+        extra = (1,) * (original_data.ndim - 2)
+        return LutParams(indices=idx.reshape(*idx.shape, *extra), lut=lut.reshape(*(1,) * original_data.ndim, *lut.shape),
+                         vector_axis=None)
+    wp._blockwise_compress = compress
+    wp._muse_patched = True
+
+
+def save_program(entries, out: Path) -> float:
+    import coreai_torch
+    from coreai_opt.casting import cast_to_16_bit_precision
+    from coreai_opt.coreai_utils.common import CompressionGranularity
+    from coreai_opt.coreai_utils.passes.weight_palettization import palettize_weights
+    conv = coreai_torch.TorchConverter(mode=coreai_torch.TorchConverter.Mode.RELEASE)
+    for name, mod, ins, outs in entries:
+        ep = torch.export.export(mod, mod.example(), strict=False).run_decompositions(coreai_torch.get_decomp_table())
+        cast_to_16_bit_precision(ep)
+        conv.add_exported_program(ep, input_names=ins, output_names=outs, entrypoint_name=name)
+    prog = conv.to_coreai()
+    patch_palettizer()
+    prog = palettize_weights(prog, lut_dtype=None, n_bits=4, granularity=CompressionGranularity.PER_TENSOR,
+                             cluster_dim=1, weight_num_threshold=1024, enable_fast_kmeans_mode=False)
+    prog.optimize()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(out, ignore_errors=True)
+    prog.save_asset(out)
+    del prog, conv
+    gc.collect()
+    mb = sum(f.stat().st_size for f in out.rglob("*") if f.is_file()) / 1e6
+    print(f"   saved {out.name}: {mb:.0f} MB", flush=True)
+    return mb
+
+
+def build_chunk(ck, layers, ctx, rows, name=None):
+    t0 = time.time()
+    KNOWN.clear()
+    mods = nn.ModuleList(Layer(ck, i) for i in layers).eval().to(torch.float16)
+    entries = []
+    for T in rows:
+        e = Entry(mods, T, ctx)
+        entries.append((f"t{T}", e, e.input_names(), e.output_names()))
+    name = name or f"chunk_L{layers[0]:02d}-{layers[-1]:02d}"
+    mb = save_program(entries, OUT / f"{name}.aimodel")
+    print(f"chunk {layers[0]}-{layers[-1]} in {time.time() - t0:.0f}s", flush=True)
+    return {"file": f"{name}.aimodel", "layers": [layers[0], layers[-1]], "sliding": [m.sliding for m in mods],
+            "entries": [x[0] for x in entries], "mb": round(mb)}
+
+
+def build_head(ck, rows):
+    t0 = time.time()
+    KNOWN.clear()
+    entries = []
+    for T in rows:
+        h = Head(ck, T).eval().to(torch.float16)
+        entries.append((f"t{T}", h, ["x"], ["logits"]))
+    mb = save_program(entries, OUT / "head.aimodel")
+    print(f"head in {time.time() - t0:.0f}s", flush=True)
+    return {"file": "head.aimodel", "entries": [x[0] for x in entries], "mb": round(mb)}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["chunk", "head", "all"])
+    ap.add_argument("layers", nargs="?", default="0-3")
+    ap.add_argument("--ctx", type=int, default=4096)
+    ap.add_argument("--rows", default="8")
+    ap.add_argument("--name", default=None)
+    a = ap.parse_args()
+    ck = Ck()
+    CFG.update(ck.cfg)
+    rows = [int(r) for r in a.rows.split(",")]
+    meta_p = OUT / "muse_build.json"
+    meta = json.loads(meta_p.read_text()) if meta_p.exists() else {"chunks": {}, "ctx": a.ctx, "rows": rows}
+    if meta.get("ctx") != a.ctx or meta.get("rows") != rows:
+        meta = {"chunks": {}, "ctx": a.ctx, "rows": rows}
+    plans = []
+    if a.cmd == "chunk":
+        lo, hi = (int(v) for v in a.layers.split("-"))
+        plans = [list(range(lo, hi + 1))]
+    elif a.cmd == "all":
+        plans = [list(range(i, i + 4)) for i in range(0, CFG["num_hidden_layers"], 4)]
+    with torch.no_grad():
+        for layers in plans:
+            info = build_chunk(ck, layers, a.ctx, rows, a.name)
+            meta["chunks"][info["file"]] = info
+            meta_p.parent.mkdir(parents=True, exist_ok=True)
+            meta_p.write_text(json.dumps(meta, indent=1))
+            gc.collect()
+        if a.cmd in ("head", "all"):
+            meta["head"] = build_head(ck, rows)
+            meta_p.write_text(json.dumps(meta, indent=1))
+
+
+if __name__ == "__main__":
+    main()
