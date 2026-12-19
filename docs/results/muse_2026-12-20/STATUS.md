@@ -38,3 +38,12 @@ Forge Qwen server: stopped for the benchmark (restart: `~/anemll-forge-start.sh 
 - 02:50 FULL MODEL ON THE ANE: 13 chunks (998 MB each) + head (693 MB) = 13.7 GB, built in ~5 min, load 8 s.
   Greedy tokens identical to llama.cpp on the test prompt ([13796, 26, 6451, 537, 7440, 17285, 4938, eos]).
   Decode 4.2 tok/s (238 ms per T=8 call, all ANE time). Prefill with the T=8 entry: 14.6 tok/s.
+- 03:40 Speed: every QLin split into 512-row parts (QLIN_ROWS=512, default now): chunk 17.4 -> 9.05 ms (1536-row or
+  uneven parts fall off the ANE: 141-150 ms). Head padded to 8 x 25600 rows: 7.2 ms.
+  **ANE decode 8.04 tok/s (124 ms / token: 13 x 9.04 ms + head 7.2 ms)**, tokens unchanged.
+  Gotchas: (1) set MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 (now default in muse_ane_run.py); without it one chunk compiled
+  to the GPU (123 ms) and cached; specializations cached without it crash with it ("Unable to use cached
+  specializations"): delete the package's cache entry (~/Library/Caches/coreai-cache/26B131/python/<main.hash hex>).
+  (2) The compile cache must be a real folder on the internal disk (a symlink to the SSD breaks loading: nilError);
+  each full Muse load adds ~13 GB there, and compiles need ~20 GB of temp space. A copy of the whole cache from
+  01:20 is on the SSD at /Volumes/MacOS External Drive/coreai-cache (can be deleted).

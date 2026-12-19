@@ -39,7 +39,8 @@ from muse_ref import Ck, PFX  # noqa: E402
 OUT = Path(os.environ.get("MUSE_OUT", "/Volumes/MacOS External Drive/muse-models/coreai"))
 HEAD_PARTS = int(os.environ.get("HEAD_PARTS", "8"))
 ATT_BLOCK = int(os.environ.get("ATT_BLOCK", "2048"))
-QLIN_SPLIT = int(os.environ.get("QLIN_SPLIT", "1"))   # output-row parts per QLin (if one grouped conv is too wide)
+QLIN_SPLIT = int(os.environ.get("QLIN_SPLIT", "13"))  # output-row parts of the MLP QLins (13: 1536 / 512 rows, fastest)
+QLIN_ROWS = int(os.environ.get("QLIN_ROWS", "512"))     # if set: every QLin split into parts of about this many rows
 KNOWN: dict[str, tuple[np.ndarray, np.ndarray]] = {}   # sha1(fp16 weight) -> (lut (16, 1), idx)
 CFG: dict = {}
 
@@ -55,6 +56,8 @@ class QLin(nn.Module):
     def __init__(self, q: np.ndarray, sc: np.ndarray, off: np.ndarray, split: int = 1):
         super().__init__()
         cout, cin = q.shape
+        if QLIN_ROWS:
+            split = max(1, round(cout / QLIN_ROWS))
         nb = cin // 256
         self.nb, self.cout = nb, cout
         edges = np.linspace(0, cout, split + 1).astype(int)
@@ -197,15 +200,19 @@ class Head(nn.Module):
         self.T = T
         self.register_buffer("normw", torch.from_numpy(ck.raw(PFX + "norm.weight").astype(np.float16)).view(1, -1, 1, 1))
         q, sc, off = ck.quant("lm_head")
-        v = q.shape[0]
-        step = -(-v // HEAD_PARTS)
+        v = self.vocab = q.shape[0]
+        step = -(-v // (HEAD_PARTS * 512)) * 512        # parts of whole 512-row QLin pieces: pad the vocab
+        pad = step * HEAD_PARTS - v
+        q = np.concatenate([q, np.full((pad, q.shape[1]), 8, np.uint8)])            # q - 8 = 0
+        sc = np.concatenate([sc, np.zeros((pad, sc.shape[1]), sc.dtype)])
+        off = np.concatenate([off, np.zeros((pad, off.shape[1]), off.dtype)])
         self.parts = nn.ModuleList(QLin(q[a:a + step], sc[a:a + step], off[a:a + step]) for a in range(0, v, step))
         self.mult = float(CFG["output_multiplier"]) / float(CFG["final_logit_softcapping"])
         self.cap = float(CFG["final_logit_softcapping"])
 
     def forward(self, x):
         h = rms_c(x, self.normw, float(CFG["rms_norm_eps"]))
-        lg = torch.cat([p(h).reshape(-1, self.T).transpose(0, 1) for p in self.parts], 1)
+        lg = torch.cat([p(h).reshape(-1, self.T).transpose(0, 1) for p in self.parts], 1)[:, :self.vocab]
         return torch.tanh(lg * self.mult) * self.cap
 
     def example(self):

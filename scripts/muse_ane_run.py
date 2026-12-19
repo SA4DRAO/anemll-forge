@@ -16,6 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
+os.environ.setdefault("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2")   # as Forge: the ANE compile mode its builds rely on
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "coreai" / "swift_bridge"))
@@ -174,16 +176,28 @@ def check(a):
             print(json.dumps(rows[-1]), flush=True)
 
 
+def bench(a):
+    """Median ANE time of the first --chunks chunks (no head) per T-row call."""
+    eng = Engine(T=a.rows, max_chunks=a.chunks)
+    eng.step(list(range(1000, 1000 + eng.T)))
+    ts = []
+    for _ in range(20):
+        t0 = time.perf_counter()
+        eng.plan.run()
+        ts.append(time.perf_counter() - t0)
+    print(json.dumps({"out": str(OUT), "chunks": a.chunks, "rows": a.rows, "ms": round(float(np.median(ts)) * 1e3, 2)}))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["gen", "check"])
+    ap.add_argument("cmd", choices=["gen", "check", "bench"])
     ap.add_argument("--prompt", default="Write a haiku about the ocean.")
     ap.add_argument("--ids", default=None, help="JSON list of prompt token ids (instead of --prompt)")
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--rows", type=int, default=8)
     ap.add_argument("--chunks", type=int, default=1)
     a = ap.parse_args()
-    gen(a) if a.cmd == "gen" else check(a)
+    {"gen": gen, "check": check, "bench": bench}[a.cmd](a)
 
 
 if __name__ == "__main__":
