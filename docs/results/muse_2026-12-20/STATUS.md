@@ -10,9 +10,9 @@ Forge Qwen server: stopped for the benchmark (restart: `~/anemll-forge-start.sh 
 - [x] 2. ANE probe: does Core AI keep UINT4 PER_BLOCK(256) weights on the ANE? (`coreai/probes/muse_int4_probe.py`)
 - [x] 3. Port one Muse layer to Core AI (sandwich norms, gated attn, sliding/full, softcap, qk scale), match a numpy reference built from the INT4 weights.
 - [x] 4. Full model chunks + head, decode loop, compare tokens with llama.cpp.
-- [ ] 4b. Speed: QLIN_SPLIT probe (keep grp intermediates small), T=64 prefill entry, longer CTX.
-- [ ] 5. DFlash-2 drafter on ANE (same arch as Forge's Qwen DFlash2: coreai/dflash2_coreai_build.py; block 16, taps 1,13,25,37,49).
-- [ ] 6. Write-up: numbers, blockers.
+- [x] 4b. Speed: 512-row QLin parts, T=64 prefill entry (longer CTX: not done, see RESULTS.md).
+- [x] 5. DFlash-2 drafter on ANE (same arch as Forge's Qwen DFlash2: coreai/dflash2_coreai_build.py; block 16, taps 1,13,25,37,49).
+- [x] 6. Write-up (RESULTS.md): numbers, blockers.
 
 ## Log
 - 01:20 Probe (`coreai/probes/muse_int4_probe.py`, one Muse MLP 6656->19968->6656, T=8, M6 ANE):
@@ -66,3 +66,9 @@ Forge Qwen server: stopped for the benchmark (restart: `~/anemll-forge-start.sh 
   K/V rows) and draft16 (block -> hidden) + head raw-logit entry r16; (C) muse_ane_run.py spec loop: verify 16 rows,
   commit k+1 rows, drafter ctx update with the committed rows' taps; (D) validate drafter vs a torch ref
   (scripts/muse_drafter_ref.py adapted from dflash2_drafter_ref.py) and report acceptance + tok/s.
+- 01:50 (clock) Spec decode on the ANE: coreai/muse_drafter_build.py (drafter.aimodel 1.5 GB, entries draft / ctx64)
+  + head r16 + `muse_ane_run.py spec`. Loader fix: open packages one at a time, load all entries right away (opening
+  all first left corrupt cache entries -> nilError on every later load until deleted).
+  ANE + drafter, chat-template prompts (same ids as the GPU run), 256 tokens: code 19.3, explain 14.5, list 26.6,
+  story 12.0 tok/s (accepted 2.9 / 1.9 / 4.3 / 1.4 per 16-row cycle; target 154 ms + drafter 25 ms per cycle).
+  Prefill (T=64): ~105 tok/s. Story output = plain greedy output token for token. File: ane_spec_bench.jsonl.

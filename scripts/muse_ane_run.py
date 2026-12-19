@@ -44,15 +44,27 @@ class Engine:
             chunks = chunks[:max_chunks]
         self.chunks = chunks
         t0 = time.time()
-        models = [B.Model(OUT / i["file"], compute="ane") for i in chunks]
-        hm = B.Model(OUT / self.meta["head"]["file"], compute="ane") if head and "head" in self.meta and not max_chunks else None
+        # one package at a time, all its entries right after opening it: opening every package first (concurrent
+        # compiles) left corrupt cache entries, and later loads of those packages fail with nilError until the entry
+        # (~/Library/Caches/coreai-cache/26B131/python/<main.hash hex>) is deleted
+        fns, models = {}, []
+        for i in chunks:
+            m = B.Model(OUT / i["file"], compute="ane")
+            for nm in i["entries"]:
+                fns[(id(m), nm)] = m.function(nm)
+            models.append(m)
+        hm = None
+        if head and "head" in self.meta and not max_chunks:
+            hm = B.Model(OUT / self.meta["head"]["file"], compute="ane")
+            for nm in self.meta["head"]["entries"]:
+                fns[(id(hm), nm)] = hm.function(nm)
         self.models = models + ([hm] if hm else [])
         self.kv = []          # per layer (k_in, v_in, sliding) shared by every T
         self.v = {}           # T -> dict(inp, kvout, taps, y, logits, plan)
         for T in self.Ts:
             shared, prev_y, binds, kvout, taps = None, None, [], [], []
             for ci, (info, m) in enumerate(zip(chunks, models)):
-                f = m.function(f"t{T}")
+                f = fns[(id(m), f"t{T}")]
                 if shared is None:
                     shared = {n: f.buffer("input", n) for n in ("x", "cos", "sin", "mask_s", "mask_f")}
                 ins = dict(shared)
@@ -73,10 +85,11 @@ class Engine:
                 prev_y = outs["y"]
             logits = None
             if hm is not None:
-                f = hm.function(f"t{T}")
+                f = fns[(id(hm), f"t{T}")]
                 logits = f.buffer("output", "logits")
                 binds.append(f.bind({"x": prev_y}, {"logits": logits}))
             self.v[T] = dict(inp=shared, kvout=kvout, taps=taps, y=prev_y, logits=logits, plan=B.Plan(binds))
+        self.fns = fns
         self.inp, self.y, self.logits, self.plan = (self.v[self.T][k] for k in ("inp", "y", "logits", "plan"))
         eq, es, eo = self.ck.quant(PFX + "embed_tokens")      # kept in RAM: one row dequantized per token
         self.emb = (eq, es.astype(np.float32), eo.astype(np.float32))
@@ -232,7 +245,7 @@ class Drafter:
         ins_d, outs_d = self.meta["entries"]["draft"]["inputs"], self.meta["entries"]["draft"]["outputs"]
         self.din = {n: f.buffer("input", n) for n in ins_d}
         self.dout = {n: f.buffer("output", n) for n in outs_d}
-        hf = eng.models[-1].function("r16")
+        hf = eng.fns[(id(eng.models[-1]), "r16")]
         self.logits = hf.buffer("output", "logits")
         self.plan = B.Plan([f.bind(self.din, self.dout), hf.bind({"x": self.dout["hidden"]}, {"logits": self.logits})])
         g = m.function("ctx64")
@@ -319,11 +332,25 @@ class Drafter:
 
 
 def spec(a):
+    """--prompts FILE: JSON {name: ids} run in one process (one load); else --prompt / --ids. --plain: no drafter."""
     tok = tokenizer()
-    ids = json.loads(a.ids) if a.ids else tok.encode(a.prompt).ids
+    if a.prompts:
+        jobs = json.loads(Path(a.prompts).read_text())
+    else:
+        jobs = {"prompt": json.loads(a.ids) if a.ids else tok.encode(a.prompt).ids}
     eng = Engine(Ts=[16, 64])
     dr = Drafter(eng)
-    print(f"loaded in {eng.load_s:.1f}s; prompt {len(ids)} tokens", flush=True)
+    print(f"loaded in {eng.load_s:.1f}s", flush=True)
+    for name, ids in jobs.items():
+        eng.reset()
+        dr.reset()
+        r = spec_one(eng, dr, ids, a.n, a.plain)
+        r["name"] = name
+        print(tok.decode(r.pop("ids"))[:300].replace("\n", " | "))
+        print(json.dumps(r), flush=True)
+
+
+def spec_one(eng, dr, ids, n_new, plain=False):
     t0 = time.time()
     lg = None
     for i in range(0, len(ids), 64):
@@ -334,13 +361,18 @@ def spec(a):
     out, acc = [], []
     t1 = time.time()
     eng.t_run = dr.t_run = 0.0
-    while len(out) < a.n:
+    while len(out) < n_new:
         out.append(b)
         if b in (200001, 200008):
             break
         P = eng.pos
         if P + 16 > eng.ctx:
             break
+        if plain:
+            lg = eng.step([b], T=16)
+            acc.append(0)
+            b = int(lg[0].argmax())
+            continue
         d = dr.propose(b, P)
         lg, tp = eng.step([b] + d, commit=0, want_taps=True)
         tgt = lg.argmax(1)
@@ -360,12 +392,11 @@ def spec(a):
             break
         b = int(tgt[k])
     t_dec = time.time() - t1
-    print(tok.decode(out))
-    print(json.dumps({"prompt_tokens": len(ids), "prefill_s": round(t_pf, 2), "decode_tokens": len(out),
+    return ({"prompt_tokens": len(ids), "prefill_s": round(t_pf, 2), "decode_tokens": len(out),
                       "decode_s": round(t_dec, 2), "decode_tok_s": round(len(out) / t_dec, 2), "cycles": len(acc),
                       "mean_accepted": round(float(np.mean(acc)), 2), "tokens_per_cycle": round(len(out) / max(len(acc), 1), 2),
                       "target_ms_per_cycle": round(eng.t_run / max(len(acc), 1) * 1e3, 1),
-                      "drafter_ms_per_cycle": round(dr.t_run / max(len(acc), 1) * 1e3, 1), "ids": out}))
+                      "drafter_ms_per_cycle": round(dr.t_run / max(len(acc), 1) * 1e3, 1), "ids": out})
 
 
 def main():
@@ -376,6 +407,8 @@ def main():
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--rows", type=int, default=8)
     ap.add_argument("--chunks", type=int, default=1)
+    ap.add_argument("--prompts", default=None)
+    ap.add_argument("--plain", action="store_true")
     ap.add_argument("--prefill", type=int, default=64, help="rows per prefill call (a built entry)")
     a = ap.parse_args()
     {"gen": gen, "check": check, "bench": bench, "spec": spec}[a.cmd](a)
