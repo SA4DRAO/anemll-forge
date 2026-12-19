@@ -1,7 +1,7 @@
 """Run Muse Glimmer 1.5 30B on the ANE from the coreai/muse_coreai_build.py packages: greedy decode, timings, and a
 check against scripts/muse_ref.py.
-    .venv-convert/bin/python scripts/muse_ane_run.py gen --prompt "Hello" [--n 64]
-    .venv-convert/bin/python scripts/muse_ane_run.py check [--chunks 1]     # chunk outputs vs the fp32 reference
+    .venv/bin/python scripts/muse_ane_run.py gen --prompt "Hello" [--n 64]
+    .venv/bin/python scripts/muse_ane_run.py check [--chunks 1]     # chunk outputs vs the fp32 reference
 The host owns the KV caches (per layer: a W-slot ring for sliding layers, a CTX-row cache for full layers), embeds
 tokens (INT4 rows, dequantized here), builds cos / sin and the additive masks, and writes each call's committed K / V
 rows (outputs kn<j> / vn<j>) into its caches."""
@@ -69,6 +69,9 @@ class Engine:
         else:
             self.logits = None
         self.plan = B.Plan(self.binds)
+        eq, es, eo = self.ck.quant(PFX + "embed_tokens")      # kept in RAM: one row dequantized per token
+        self.emb = (eq, es.astype(np.float32), eo.astype(np.float32))
+        self.t_run = 0.0
         self.load_s = time.time() - t0
         self.reset()
 
@@ -83,7 +86,9 @@ class Engine:
         """Run up to T tokens at positions pos.. ; commit their K / V; return logits (n, vocab) or None."""
         T, n, P = self.T, len(toks), self.pos
         assert 0 < n <= T and P + n <= self.ctx
-        e = self.ck.embed(toks).astype(np.float32)
+        eq, es, eo = self.emb
+        r = np.asarray(toks)
+        e = ((eq[r].reshape(n, -1, 256).astype(np.float32) + eo[r][..., None]) * es[r][..., None]).reshape(n, -1)
         e = e / np.sqrt((e * e).mean(-1, keepdims=True) + self.c["rms_norm_eps"])
         x = np.zeros((self.hid, T), np.float32)
         x[:, :n] = e.T
@@ -98,7 +103,9 @@ class Engine:
         sp = self.slot_pos[None, :]
         ok = (sp >= 0) & (sp < P) & (sp > pos[:, None] - self.W)
         self.inp["mask_s"].np[...] = np.where(ok, 0, NEG)
+        t0 = time.perf_counter()
         self.plan.run()
+        self.t_run += time.perf_counter() - t0
         for k, v, kn, vn, sl in self.kv:
             knew, vnew = np.asarray(kn.np)[:, :n], np.asarray(vn.np)[:, :n]
             if sl:
@@ -120,9 +127,9 @@ def tokenizer():
 
 
 def gen(a):
-    eng = Engine(T=a.rows)
     tok = tokenizer()
     ids = json.loads(a.ids) if a.ids else tok.encode(a.prompt).ids
+    eng = Engine(T=a.rows)
     print(f"loaded {len(eng.chunks)} chunks + head in {eng.load_s:.1f}s; prompt {len(ids)} tokens", flush=True)
     t0 = time.time()
     lg = None
@@ -132,6 +139,7 @@ def gen(a):
     out = []
     nxt = int(lg[-1].argmax())
     t1 = time.time()
+    eng.t_run = 0.0
     for _ in range(a.n):
         out.append(nxt)
         if nxt in (200001, 200008):
@@ -142,7 +150,8 @@ def gen(a):
     print(tok.decode(out))
     print(json.dumps({"prompt_tokens": len(ids), "prefill_s": round(t_pf, 2), "prefill_tok_s": round(len(ids) / t_pf, 1),
                       "decode_tokens": len(out), "decode_s": round(t_dec, 2), "decode_tok_s": round(len(out) / t_dec, 2),
-                      "ms_per_call": round(t_dec / max(len(out), 1) * 1e3, 1), "ids": out}))
+                      "ms_per_call": round(t_dec / max(len(out), 1) * 1e3, 1),
+                      "ane_ms_per_call": round(eng.t_run / max(len(out), 1) * 1e3, 1), "ids": out}))
 
 
 def check(a):

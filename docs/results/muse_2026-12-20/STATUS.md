@@ -6,11 +6,12 @@ llama.cpp master (Muse 1.5 merged 2026-12-18) built at `/Volumes/MacOS External 
 Forge Qwen server: stopped for the benchmark (restart: `~/anemll-forge-start.sh start`).
 
 ## Plan
-- [ ] 1. GPU baseline: llama-bench + llama-server with Meta's INT4 Q4_K GGUF, with and without the DFlash drafter.
-- [ ] 2. ANE probe: does Core AI keep UINT4 PER_BLOCK(256) weights on the ANE? (`coreai/probes/muse_int4_probe.py`)
-- [ ] 3. Port one Muse layer to Core AI (sandwich norms, gated attn, sliding/full, softcap, qk scale), match a numpy reference built from the INT4 weights.
-- [ ] 4. Full model chunks + head, decode loop, compare tokens with llama.cpp.
-- [ ] 5. DFlash-2 drafter on ANE.
+- [x] 1. GPU baseline: llama-bench + llama-server with Meta's INT4 Q4_K GGUF, with and without the DFlash drafter.
+- [x] 2. ANE probe: does Core AI keep UINT4 PER_BLOCK(256) weights on the ANE? (`coreai/probes/muse_int4_probe.py`)
+- [x] 3. Port one Muse layer to Core AI (sandwich norms, gated attn, sliding/full, softcap, qk scale), match a numpy reference built from the INT4 weights.
+- [x] 4. Full model chunks + head, decode loop, compare tokens with llama.cpp.
+- [ ] 4b. Speed: QLIN_SPLIT probe (keep grp intermediates small), T=64 prefill entry, longer CTX.
+- [ ] 5. DFlash-2 drafter on ANE (same arch as Forge's Qwen DFlash2: coreai/dflash2_coreai_build.py; block 16, taps 1,13,25,37,49).
 - [ ] 6. Write-up: numbers, blockers.
 
 ## Log
@@ -30,3 +31,10 @@ Forge Qwen server: stopped for the benchmark (restart: `~/anemll-forge-start.sh 
   Chunk L00-03: 998 MB, builds in 17 s. ANE vs fp32 reference: max rel err 2.3e-4 (rows 0-8), cos >= 0.99993. 
   Residual max|x| grows to ~940 by layer 8 (fp16 ok).
 - Qwen handoff: `tools/qwen_handoff/watch.sh` running (pid in ~/muse-work/qwen-watch.log); dormant until ~/muse-work/HANDOFF exists.
+- 02:35 GPU baseline (llama.cpp master ca6e2e4, Metal, Meta INT4 Q4_K GGUF, FA on, nothing else running):
+  llama-bench pp512 237.8 tok/s, pp2048 237.3, tg128 9.74. Server greedy 256 tok, 4 prompts: plain 9.66-9.72 tok/s;
+  with Meta's DFlash drafter (n-max 15): code 14.1, explain 11.2, list 18.1, story 8.9 tok/s.
+  Files: llama_bench.json, server_bench.jsonl, gpu_bench.sh.
+- 02:50 FULL MODEL ON THE ANE: 13 chunks (998 MB each) + head (693 MB) = 13.7 GB, built in ~5 min, load 8 s.
+  Greedy tokens identical to llama.cpp on the test prompt ([13796, 26, 6451, 537, 7440, 17285, 4938, eos]).
+  Decode 4.2 tok/s (238 ms per T=8 call, all ANE time). Prefill with the T=8 entry: 14.6 tok/s.
