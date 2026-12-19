@@ -47,3 +47,22 @@ Forge Qwen server: stopped for the benchmark (restart: `~/anemll-forge-start.sh 
   (2) The compile cache must be a real folder on the internal disk (a symlink to the SSD breaks loading: nilError);
   each full Muse load adds ~13 GB there, and compiles need ~20 GB of temp space. A copy of the whole cache from
   01:20 is on the SSD at /Volumes/MacOS External Drive/coreai-cache (can be deleted).
+- 03:55 Rows per call, chunk L00-03: T=8 9.1 ms, T=16 11.1, T=32 18.1, T=64 37.2. => a 16-row DFlash verify costs
+  ~1.2x a decode step (~150 ms full model); T=64 prefill ~0.5 s per 64 tokens (~130 tok/s).
+  NEXT: full build with --rows 8,16,64 (in progress), prefill with T=64 in muse_ane_run.py, then the drafter:
+  port coreai/dflash2_coreai_build.py + scripts/dflash2_ane_drafter.py to Muse (hidden 6656, inter 19968, 8 kv heads,
+  block 16, mask 201818, taps after layers 1,13,25,37,49 = chunk-internal outputs of layers 1, 13, 25, 37, 49;
+  drafter weights INT4 -> QLin; embed + lm_head shared with the target).
+- Drafter design (from llama.cpp src/models/dflash.cpp + Meta's dflash GGUF metadata):
+  * features = residual after target layers 1,13,25,37,49 (0-based; GGUF target_layers 2,14,26,38,50 = inputs) concat
+    -> (N, 33280) -> fc (INT4) -> RMSNorm(hidden_norm) -> per draft layer K = rope(k_norm(k_proj)), V = v_proj
+    (8 kv heads, ring W=2048, slot = pos % W, NON-causal window |q-k| < 2048).
+  * block = [anchor, mask(201818) x 15] RAW target embedding rows (no RMSNorm) at positions p..p+15.
+  * 5 layers as scripts/dflash2_drafter_ref.py (dynamic 2-tap grouped conv, group 16), final norm.
+  * logits = RAW lm_head (Meta's GGUF has no logit_scale / softcap keys, so llama.cpp applies neither), top-16,
+    selector: hp = hidden_projection(h) (256), s = unary + succ[cand] @ (pred_cb[prev] * hp), greedy walk.
+  * Taps always sit at chunk-local layer j=1 (chunks 0,3,6,9,12).
+  Plan: (A) chunk entries output `tap` for tap chunks; (B) coreai/muse_drafter_build.py: entries ctx16 (feats ->
+  K/V rows) and draft16 (block -> hidden) + head raw-logit entry r16; (C) muse_ane_run.py spec loop: verify 16 rows,
+  commit k+1 rows, drafter ctx update with the committed rows' taps; (D) validate drafter vs a torch ref
+  (scripts/muse_drafter_ref.py adapted from dflash2_drafter_ref.py) and report acceptance + tok/s.
