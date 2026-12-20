@@ -1,0 +1,32 @@
+{
+ "source": "scripts/muse_ane_run.py bench --chunks 1 --rows R (chunk L00-03, median of 20 ANE calls); int4 from the 8/16/32/64-row test build, lut4 / vq3 / vq2 from QUANT=... test builds",
+ "ms": {
+  "int4": {
+   "8": 9.1,
+   "16": 11.14,
+   "32": 18.07,
+   "64": 37.19
+  },
+  "lut4": {
+   "8": 7.37,
+   "16": 7.78,
+   "64": 12.38
+  },
+  "vq3": {
+   "8": 6.28,
+   "16": 6.64,
+   "64": 13.72
+  },
+  "vq2": {
+   "8": 7.16,
+   "16": 7.65,
+   "64": 16.61
+  }
+ },
+ "mb": {
+  "int4": 999,
+  "lut4": 969,
+  "vq3": 770,
+  "vq2": 570
+ }
+}

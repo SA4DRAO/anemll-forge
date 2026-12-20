@@ -1,0 +1,16 @@
+{
+ "source": "scratchpad at1m.py on the long-context engine (LongEngine, int8 cache, ctx 1048576), median of 3 steps, 2026-12-20; T8 = one real token, T16 = 16-row verify",
+ "data": {
+  "kv": "i8",
+  "ctx": 1048576,
+  "P1000_T8_ms": 153.7,
+  "P1000_T16_ms": 189.6,
+  "P262144_T8_ms": 222.7,
+  "P262144_T16_ms": 755.3,
+  "P524288_T8_ms": 286.5,
+  "P524288_T16_ms": 1344.1,
+  "P1048376_T8_ms": 428.7,
+  "P1048376_T16_ms": 2512.8,
+  "free+inactive_gb": 3.4
+ }
+}
