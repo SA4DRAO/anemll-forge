@@ -199,9 +199,7 @@ class Layer(nn.Module):
             self.register_buffer(m.split("_")[0] + "_" + m.split("_")[1][:4], torch.from_numpy(w).view(1, -1, 1, 1))
         # HERETIC_R: (52, hidden) refusal directions (scripts/heretic_directions.py). The Heretic model is the base with
         # W' = (I - r r^T) W on o_proj and down_proj, so projecting r out of those outputs gives it with these weights.
-        self.r = None
-        if HERETIC_R is not None:
-            self.register_buffer("r", torch.from_numpy(HERETIC_R[i].astype(np.float16)).view(1, -1, 1, 1))
+        self.register_buffer("r", None if HERETIC_R is None else torch.from_numpy(HERETIC_R[i].astype(np.float16)).view(1, -1, 1, 1))
         self.nh, self.nkv, self.hd = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
         self.qs, self.eps, self.peps = float(c["qk_scale_factor"]), float(c["rms_norm_eps"]), float(c["post_norm_eps"])
 

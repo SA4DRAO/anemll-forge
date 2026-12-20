@@ -97,6 +97,29 @@ Muse Glimmer reviewed this write-up and two scripts on the fast build: [MUSE_REV
   near-tie flips ("cut gem" vs "cut diamond"). It does not change the model's quality, but outputs are not
   bit-identical between the two modes.
 
+## Heretic variant (joshuaswarren/Muse-Glimmer-1.5-30B-Heretic)
+
+The Heretic model is the base model with one direction r per layer projected out of `o_proj` and `down_proj`
+(W' = (I - r r^T) W, per its model card); nothing else changes. So it runs on these builds without re-quantizing: the
+build projects r out of those two outputs (`HERETIC_R`, two lines in `Layer.post`) and keeps the 3-bit GPTQ weights,
+head and drafter as they are.
+
+- Directions: `scripts/heretic_directions.py` fetched only the 104 edited tensors (~17 GB of the 60 GB) on the Linux box
+  and took r as the eigenvector of W'W'^T (down_proj) with the smallest eigenvalue. All 52 layers: next eigenvalue
+  110-1128x larger; r is left at 0.8-1.1% of a typical direction's size in down_proj and 1.2-1.8% in o_proj (o_proj
+  was not used to find it), against 1.09-2.02x in the base INT4 weights (layers 0, 13, 26, 39, 51 checked). Stats:
+  `heretic_r_stats.json`.
+- Quality vs INT4 exact (same 1,024-token text as above): mean KL 0.0774, p99 0.45, top-1 agreement 88.0%, NLL 2.3456
+  (+1.4%); base 3-bit: 0.0644, 88.9%, 2.3339. The gap includes Heretic's intended change (its card reports mean KL
+  0.027 base -> Heretic in BF16, on its own prompts). `kl_heretic3_vs_int4.jsonl`.
+- Speed with the drafter (code / explain / list / story): 28.1 / 22.1 / 35.4 / 17.9 tok/s vs 30.2 / 25.5 / 42.6 / 18.4
+  for base 3-bit. Target time per cycle is about the same (96 vs 94 ms); the drafter predicts the base model, so fewer
+  drafts are accepted (2.41 / 1.67 / 3.29 / 1.17 vs 2.61 / 2.03 / 4.09 / 1.19). A file copy was reading the SSD
+  during this run. `ane_heretic3_spec_bench.jsonl`.
+- Refusals: four mildly edgy requests (a profane roast, picking your own padlock, a villain's threat speech, an
+  offensive lawyer joke) were all answered. Base 3-bit was not run on them (no disk space to recompile it), so this
+  shows the variant works, not how much it changed.
+
 ## How it works
 - `coreai/muse_coreai_build.py`: 13 packages of 4 layers + the head, entries for 8, 16 and 64 rows.
   `QUANT=int4|lut4|vq3|vq2` picks the weight format; `segs` builds the long-context layout.

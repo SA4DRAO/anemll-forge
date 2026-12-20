@@ -1,0 +1,1 @@
+{"out": "coreai-gptq3v2-heretic", "tokens": 1024, "kl_mean": 0.0774, "kl_p99": 0.45, "top1_agree": 0.8799, "ref_nll": 2.3124, "nll": 2.3456, "quant": "gptq3 v2 + Heretic directions (HERETIC_R)"}

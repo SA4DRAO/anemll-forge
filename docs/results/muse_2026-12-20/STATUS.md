@@ -134,6 +134,8 @@ INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT 
 - [ ] INT4 re-measure with the host fix. First try (20:40) discarded: target 421 ms per cycle vs ~180 before, while the
       Cyberpunk rsync (4.5 GB RSS, reading the same SSD) ran and ~1.6 GB was swapped out. Rerun after the move ends.
       Log kept: ~/muse-work/logs/spec_int4_fix_contended.log.
-- [ ] Heretic (joshuaswarren/Muse-Glimmer-1.5-30B-Heretic): r per layer recovered on the Linux box
+- [x] Heretic (joshuaswarren/Muse-Glimmer-1.5-30B-Heretic): r per layer recovered on the Linux box
       (scripts/heretic_directions.py; layer 0: eigen gap 968x, r left in down 0.8%, in o_proj 1.1%), then 3-bit chunks
       with HERETIC_R (projection on o_proj / down_proj outputs), KL vs INT4, a mild refusal check, speed.
+      DONE 21:51: KL vs INT4 0.0774 / top-1 88.0%; spec 28.1 / 22.1 / 35.4 / 17.9; 4 mild requests answered. Packages:
+      SSD muse-models/coreai-gptq3v2-heretic (chunks; head + drafter are links to coreai-gptq3v2).
