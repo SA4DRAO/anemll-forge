@@ -96,5 +96,7 @@ INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT 
   The 3-bit drafter fails the ANE compile (95-120 ms per cycle); kept as coreai-gptq3/drafter-vq3.aimodel, unused.
   Forge Qwen for comparison: 32 code / 17 prose / 58 JSON.
 - [ ] E. Long-context segs in the chosen quant.
-- [ ] F. Muse Glimmer reviews the work (RESULTS.md + key scripts) on the fast build; save the review.
-- [ ] G. Update RESULTS.md, commit.
+- [x] F. Muse review on the fast build -> MUSE_REVIEW.md. Valid findings fixed: per-cycle wall time vs ANE timings
+  (~20 ms host overhead, now in the tables), over-broad provenance claim, GPTQ edge-case guard. Default reasoning effort
+  is xhigh; use reasoning_effort='low' in apply_chat_template for short answers in the 4K window.
+- [x] G. RESULTS.md, charts, STATUS.md updated and pushed (feat/muse-ane).

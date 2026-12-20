@@ -483,8 +483,12 @@ def spec(a):
         dr.reset()
         r = spec_one(eng, dr, ids, a.n, a.plain)
         r["name"] = name
-        print(tok.decode(r.pop("ids"))[:300].replace("\n", " | "))
+        text = tok.decode(r.pop("ids"))
+        print(text[:300].replace("\n", " | "))
         print(json.dumps(r), flush=True)
+        if a.out:
+            with open(a.out, "a") as f:
+                f.write(json.dumps({"name": name, "text": text, **r}) + "\n")
 
 
 def spec_one(eng, dr, ids, n_new, plain=False):
@@ -588,6 +592,7 @@ def main():
     ap.add_argument("--save", default=None)
     ap.add_argument("--ref", default=None)
     ap.add_argument("--plain", action="store_true")
+    ap.add_argument("--out", default=None, help="spec: append {name, text, stats} JSON lines here")
     ap.add_argument("--long", action="store_true", help="long-context engine (segs + GPU attention)")
     ap.add_argument("--ctx", type=int, default=65536)
     ap.add_argument("--kv", default="f16", choices=["f16", "i8"])

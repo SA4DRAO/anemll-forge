@@ -70,6 +70,7 @@ def gptq(w, H, cd, n, block=128, damp=0.01):
     """w (rows, cols) fp32 on DEV, H (cols, cols) = sum x x^T. Returns lut (n, cd), idx (rows/cd, cols), rs (rows,),
     and the relative output error proxy (rtn_err, gptq_err) = tr(dW H dW^T) / tr(W H W^T)."""
     rows, cols = w.shape
+    assert rows % cd == 0 and n <= 256, (rows, cd, n)   # idx is uint8, rows grouped in cd's
     rs, c = fit_codebook(w, cd, n)
     W = (w / rs).clone()
     Hd = H.clone()

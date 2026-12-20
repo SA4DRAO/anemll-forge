@@ -137,7 +137,10 @@ def tables() -> str:
            ", ".join(f"{p} {ane[p]['mean_accepted']:.2f}" for p in PROMPTS) + "." +
            (" 3-bit GPTQ: " + ", ".join(f"{p} {vq3[p]['mean_accepted']:.2f}" for p in PROMPTS) + "." if vq3 else ""),
            "", "Per 16-row cycle: INT4 exact target %.1f ms + drafter %.1f ms" % (ane["code"]["target_ms_per_cycle"], ane["code"]["drafter_ms_per_cycle"])
-           + ("; 3-bit GPTQ target %.1f ms + drafter %.1f ms." % (vq3["code"]["target_ms_per_cycle"], vq3["code"]["drafter_ms_per_cycle"]) if vq3 else ".")]
+           + ("; 3-bit GPTQ target %.1f ms + drafter %.1f ms." % (vq3["code"]["target_ms_per_cycle"], vq3["code"]["drafter_ms_per_cycle"]) if vq3 else "."),
+           "Measured wall time per cycle (decode time / cycles, code prompt) is higher: INT4 exact %.1f ms" % (1000 * ane["code"]["decode_s"] / ane["code"]["cycles"])
+           + ("; 3-bit GPTQ %.1f ms" % (1000 * vq3["code"]["decode_s"] / vq3["code"]["cycles"]) if vq3 else "")
+           + ". The difference (~20 ms per cycle) is host-side work (Python, the drafter's selector walk) outside the Neural Engine calls."]
     c = json.loads((D / "context_decode_i8.json").read_text())["data"]
     pts = sorted((int(k[1:k.index("_")]), v, c[k.replace("T8", "T16")]) for k, v in c.items() if k.endswith("_T8_ms"))
     ctx = ["", "| context position | " + " | ".join(f"{p:,}" for p, _, _ in pts) + " |",
