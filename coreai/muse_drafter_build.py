@@ -30,6 +30,15 @@ f16 = torch.float16
 torch.set_grad_enabled(False)
 
 
+def lin(qso, mlp):
+    """M.QUANT: int4 exact (QLin) | lut4 | vq3 / vq2 (MLP vector LUT), as the target."""
+    if M.QUANT == "int4":
+        return M.QLin(*qso)
+    if M.QUANT in ("vq3", "vq2") and mlp:
+        return M.LutLin(*qso, cd=2, n=64 if M.QUANT == "vq3" else 16)
+    return M.LutLin(*qso)
+
+
 def rms_robust(x, w, dim, eps):
     m = x.abs().amax(dim, keepdim=True).clamp_min(1e-3)
     xs = x / m
@@ -53,9 +62,9 @@ class Layer(nn.Module):
         self.nh, self.nkv, self.hd, self.C = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"], cfg["hidden_size"]
         self.g = self.C // cfg["dflash_config"]["conv_group_size"]
         for n in ("q_proj", "k_proj", "v_proj", "o_proj"):
-            setattr(self, n, M.QLin(*ck.quant(p + "self_attn." + n)))
+            setattr(self, n, lin(ck.quant(p + "self_attn." + n), False))
         for n in ("gate_proj", "up_proj", "down_proj"):
-            setattr(self, n, M.QLin(*ck.quant(p + "mlp." + n)))
+            setattr(self, n, lin(ck.quant(p + "mlp." + n), True))
         for n, k in (("akp", "attention_conv"), ("mkp", "mlp_conv")):
             w = ck.raw(p + k + ".kernel_projection.weight")
             c = nn.Conv2d(w.shape[1], w.shape[0], 1, bias=False)
@@ -110,7 +119,7 @@ class Core(nn.Module):
         super().__init__()
         self.L, self.C, self.eps = cfg["num_hidden_layers"], cfg["hidden_size"], float(cfg["rms_norm_eps"])
         self.F = len(cfg["dflash_config"]["target_layer_ids"]) * self.C
-        self.fc = M.QLin(*ck.quant("fc"))
+        self.fc = lin(ck.quant("fc"), False)
         self.register_buffer("hidden_norm", torch.from_numpy(ck.raw("hidden_norm.weight").astype(np.float16)).view(1, -1, 1, 1))
         self.layers = nn.ModuleList(Layer(ck, cfg, i) for i in range(self.L))
         self.register_buffer("norm", torch.from_numpy(ck.raw("norm.weight").astype(np.float16)).view(1, -1, 1, 1))

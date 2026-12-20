@@ -72,3 +72,15 @@ Forge Qwen server: stopped for the benchmark (restart: `~/anemll-forge-start.sh 
   ANE + drafter, chat-template prompts (same ids as the GPU run), 256 tokens: code 19.3, explain 14.5, list 26.6,
   story 12.0 tok/s (accepted 2.9 / 1.9 / 4.3 / 1.4 per 16-row cycle; target 154 ms + drafter 25 ms per cycle).
   Prefill (T=64): ~105 tok/s. Story output = plain greedy output token for token. File: ane_spec_bench.jsonl.
+
+## Night 2 plan (user: "similar to Qwen/Forge speed, lower quant fine; improve as much as possible; review the work with Muse Glimmer once it runs at Forge-like speed")
+Why INT4-exact is slow: decode reads ~14 GB of 4-bit weights per token at ~130 GB/s (bandwidth bound, ~9.5 tok/s ceiling);
+Meta's per-256-block scales need the grp rewrite, 3x slower at 64 rows (37 vs 12 ms per chunk). One chunk:
+INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT + LUT4 attention) 6.3/6.6/13.7, vq2 7.2/7.7/16.6.
+- [x] A. vq3 full build (QUANT=vq3 MUSE_OUT=.../coreai-vq3), RTN fit to the INT4 weights (rel err ~14%).
+- [ ] B. Quality: evalkl INT4 (ref) vs vq3 on docs/QUANTIZATION.md text (KL, top-1 agreement, NLL).
+- [ ] C. Improve quality if needed (activation-weighted fit / GPTQ / keep sensitive layers INT4 or LUT4).
+- [ ] D. Drafter in vq3 + spec benchmark on the 4 chat prompts (target: Forge Qwen 32 code / 17 prose / 58 JSON).
+- [ ] E. Long-context segs in the chosen quant.
+- [ ] F. Muse Glimmer reviews the work (RESULTS.md + key scripts) on the fast build; save the review.
+- [ ] G. Update RESULTS.md, commit.

@@ -31,10 +31,40 @@ Why the ANE wins with the drafter: verifying 16 drafted tokens costs the ANE onl
 - `scripts/muse_ane_run.py`: host runtime (KV caches, masks, selector walk).
   `gen` (plain), `spec` (with drafter), `check`, `bench`.
 
+## Long context (up to the model's maximum, 1,048,576 tokens)
+Muse has 13 full-attention layers (no position encoding) and 39 sliding layers (2,048-token window). The long-context
+layout (`coreai/muse_coreai_build.py segs`, `scripts/muse_ane_run.py spec --long --ctx N --kv f16|i8`) cuts the model
+into 14 ANE segments at the full-attention layers; their attention over the whole history runs on the GPU
+(`scripts/gpu_attn.py`, a split-key Metal kernel) against a cache in GPU memory. The ANE packages no longer depend on
+the context length.
+
+| | fp16 cache | int8 cache (one scale per row) |
+|---|---|---|
+| memory at 1M | 13.6 GB (does not fit next to the 15 GB of weights) | 7.1 GB (fits, ~3 GB left) |
+| practical max | ~512K | **1,048,576** |
+
+Decode speed vs context position (int8 cache, single-token steps):
+
+| context | 1K | 256K | 512K | 1M |
+|---|---|---|---|---|
+| ms / token | 154 | 223 | 287 | 429 |
+| tok/s | 6.5 | 4.5 | 3.5 | 2.3 |
+
+With the drafter, a 16-row verify costs 190 ms at 1K but 2.5 s at 1M, so the runner drafts only while it is cheaper
+per token (break-even ~100K for prose) and decodes plainly after that.
+
+Prompt reading slows as the context fills: ~100 tok/s at the start, ~81 tok/s average over 50K. Estimated time to
+fill: 128K ~45 min, 256K ~2 h, 1M ~24 h (the attention work grows with the square of the length; even a perfect
+kernel on this GPU would need ~6 h for 1M).
+
+Needle test (`scripts/muse_long_test.py`: a passphrase hidden in this repo's own text): 50K tokens, fp16 cache,
+needle at 50%: found.
+
 ## Limits / blockers
-- Context is 4096 tokens in this build (`--ctx`); longer needs a rebuild and more host memory for the full-attention
-  caches. Not tested beyond 4096.
-- Prefill is ~2.3x slower than the GPU.
+- Prefill is ~2.3x slower than the GPU at short context, and filling very long contexts takes hours (see above).
+  A faster multi-row attention kernel is the main remaining speedup; a first matrix-instruction version was slower
+  than the plain kernel and was dropped.
+- The 4K layout (13 chunks) is faster at short context (no GPU round trips: 12.0 vs 10.5 tok/s on the story prompt).
 - Each first load compiles for ~3 minutes and adds ~15 GB to `~/Library/Caches/coreai-cache` on the internal disk
   (must be a real folder there, not a symlink). Changing the packages means deleting their old cache entries.
 - Not a server yet: a command-line runner. An OpenAI-compatible server around `spec_one` is the next step.

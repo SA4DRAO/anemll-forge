@@ -86,6 +86,64 @@ class QLin(nn.Module):
         return y + self.oc(bsum)
 
 
+QUANT = os.environ.get("QUANT", "int4")   # int4: Meta's exact INT4 (QLin) | lut4: Forge's LUT4 per tensor + row scale
+
+
+def _kmeans(samp, n, iters=25):
+    """k-means of (N, cd) samples with n centers (torch, MPS if present)."""
+    dev = "mps" if torch.backends.mps.is_available() else "cpu"
+    x = torch.from_numpy(samp).float().to(dev)
+    c = x[torch.randperm(len(x), generator=torch.Generator().manual_seed(0))[:n].to(dev)].clone()
+    for _ in range(iters):
+        a = torch.cdist(x, c).argmin(1)
+        s = torch.zeros_like(c).index_add_(0, a, x)
+        k = torch.bincount(a, minlength=n).float()[:, None]
+        c = torch.where(k > 0, s / k.clamp_min(1), c)
+    return c.cpu().numpy()
+
+
+def _assign(u, c, rows=4096):
+    dev = "mps" if torch.backends.mps.is_available() else "cpu"
+    ct = torch.from_numpy(c).float().to(dev)
+    out = np.empty(len(u), np.uint8)
+    for a in range(0, len(u), rows * 256):
+        out[a:a + rows * 256] = torch.cdist(torch.from_numpy(u[a:a + rows * 256]).float().to(dev), ct).argmin(1).cpu().numpy()
+    return out
+
+
+class LutLin(nn.Module):
+    """Forge-style LUT weights fit to the dequantized INT4 weights, then a per-output-row scale:
+    cd=1, n=16: LUT4 per tensor (4 bits / weight); cd=2: vector LUT over pairs of output rows, n=64 (3 bits) or n=16
+    (2 bits). A plain palettized 1x1 conv the ANE runs natively."""
+
+    def __init__(self, q: np.ndarray, sc: np.ndarray, off: np.ndarray, split: int = 1, cd: int = 1, n: int = 16):
+        super().__init__()
+        cout, cin = q.shape
+        w = ((q.reshape(cout, -1, 256).astype(np.float32) + off[..., None]) * sc[..., None]).reshape(cout, cin)
+        rs = np.sqrt((w * w).mean(1, keepdims=True)).clip(1e-8)
+        u = w / rs
+        vec = u.reshape(cout // cd, cd, cin).transpose(0, 2, 1).reshape(-1, cd)        # (cout/cd * cin, cd)
+        samp = vec[np.random.default_rng(0).choice(len(vec), 400000)]
+        c = _kmeans(samp, n).astype(np.float16)
+        idx = _assign(vec, c).reshape(cout // cd, cin)
+        wq = c[idx].transpose(0, 2, 1).reshape(cout, cin)
+        self.err = float(np.linalg.norm(wq.astype(np.float32) * rs - w) / np.linalg.norm(w))
+        parts = max(1, round(cout / QLIN_ROWS)) if QLIN_ROWS else 1
+        edges = (np.linspace(0, cout // cd, parts + 1).astype(int)) * cd
+        self.parts = nn.ModuleList()
+        for a, b in zip(edges[:-1], edges[1:]):
+            wp = np.ascontiguousarray(wq[a:b])
+            KNOWN[wkey(wp)] = (c.reshape(n, cd), idx[a // cd:b // cd])
+            cv = nn.Conv2d(cin, b - a, 1, bias=False)
+            cv.weight = nn.Parameter(torch.from_numpy(wp).view(b - a, cin, 1, 1), requires_grad=False)
+            self.parts.append(cv)
+        self.register_buffer("rs", torch.from_numpy(rs.astype(np.float16)).view(1, cout, 1, 1))
+
+    def forward(self, x):
+        y = self.parts[0](x) if len(self.parts) == 1 else torch.cat([c(x) for c in self.parts], 1)
+        return y * self.rs
+
+
 def rms_c(x, w, eps):
     """Scale-free RMSNorm over channels of (1, C, 1, T): x / max|x| keeps the squares in [0, 1] in fp16."""
     m = x.abs().amax(1, keepdim=True).clamp_min(1e-3)
@@ -109,7 +167,14 @@ class Layer(nn.Module):
         c = CFG
         p = f"{PFX}layers.{i}."
         self.i, self.sliding = i, c["layer_types"][i] == "sliding_attention"
-        Q = lambda m, s=1: QLin(*ck.quant(p + m), split=s)
+        # QUANT: int4 (exact) | lut4 (all LUT4) | vq3 / vq2 (MLP 3- / 2-bit vector LUT, attention LUT4)
+        def Q(m, s=1):
+            if QUANT == "int4":
+                return QLin(*ck.quant(p + m), split=s)
+            mlp = m.startswith("mlp.")
+            if QUANT in ("vq3", "vq2") and mlp:
+                return LutLin(*ck.quant(p + m), cd=2, n=64 if QUANT == "vq3" else 16)
+            return LutLin(*ck.quant(p + m))
         self.q, self.k, self.v, self.g, self.o = (Q(f"self_attn.{m}_proj") for m in ("q", "k", "v", "gate", "o"))
         self.gate, self.up, self.down = (Q(f"mlp.{m}_proj", QLIN_SPLIT) for m in ("gate", "up", "down"))
         for m in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"):
@@ -271,7 +336,8 @@ class Head(nn.Module):
         q = np.concatenate([q, np.full((pad, q.shape[1]), 8, np.uint8)])            # q - 8 = 0
         sc = np.concatenate([sc, np.zeros((pad, sc.shape[1]), sc.dtype)])
         off = np.concatenate([off, np.zeros((pad, off.shape[1]), off.dtype)])
-        self.parts = nn.ModuleList(QLin(q[a:a + step], sc[a:a + step], off[a:a + step]) for a in range(0, v, step))
+        Lin = QLin if QUANT == "int4" else LutLin
+        self.parts = nn.ModuleList(Lin(q[a:a + step], sc[a:a + step], off[a:a + step]) for a in range(0, v, step))
         self.mult = float(CFG["output_multiplier"]) / float(CFG["final_logit_softcapping"])
         self.cap = float(CFG["final_logit_softcapping"])
 
@@ -284,6 +350,9 @@ class Head(nn.Module):
         return (torch.zeros(1, CFG["hidden_size"], 1, self.T, dtype=torch.float16),)
 
 
+_PAL_BITS = None
+
+
 def patch_palettizer():
     """Store the registered weights exactly (their LUT / indices); leave every other weight uncompressed fp16."""
     from coreai_opt.coreai_utils._utils.palettize_utils import LutParams
@@ -292,14 +361,26 @@ def patch_palettizer():
         return
 
     def compress(original_data, mode, *args, **kwargs):
+        global _PAL_BITS
         known = KNOWN.get(wkey(original_data))
+        _PAL_BITS = None if known is None else int(np.log2(known[0].shape[0]))
         if known is None:
             return None
         lut, idx = known
         extra = (1,) * (original_data.ndim - 2)
-        return LutParams(indices=idx.reshape(*idx.shape, *extra), lut=lut.reshape(*(1,) * original_data.ndim, *lut.shape),
-                         vector_axis=None)
+        return LutParams(indices=idx.reshape(*idx.shape, *extra).astype(np.uint8),
+                         lut=lut.reshape(*(1,) * original_data.ndim, *lut.shape), vector_axis=0 if lut.shape[1] > 1 else None)
     wp._blockwise_compress = compress
+    it = wp.IntegerType
+
+    class _IndexType:  # index width from the LUT just compressed (as qwen38_coreai_build): 16 -> 4 bits, 64 -> 6
+        get_signed = staticmethod(it.get_signed)
+
+        @staticmethod
+        def get_unsigned(n):
+            return it.get_unsigned(n if _PAL_BITS is None else _PAL_BITS)
+    wp.IntegerType = _IndexType
+    wp._is_cluster_dim_valid = lambda op, cluster_dim, channel_axis: list(op.result.type.shape)[channel_axis] % cluster_dim == 0
     wp._muse_patched = True
 
 
@@ -316,7 +397,7 @@ def save_program(entries, out: Path) -> float:
     prog = conv.to_coreai()
     patch_palettizer()
     prog = palettize_weights(prog, lut_dtype=None, n_bits=4, granularity=CompressionGranularity.PER_TENSOR,
-                             cluster_dim=1, weight_num_threshold=1024, enable_fast_kmeans_mode=False)
+                             cluster_dim=2 if QUANT in ('vq3', 'vq2') else 1, weight_num_threshold=1024, enable_fast_kmeans_mode=False)
     prog.optimize()
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(out, ignore_errors=True)
@@ -336,6 +417,9 @@ def build_chunk(ck, layers, ctx, rows, name=None):
     for T in rows:
         e = Entry(mods, T, ctx)
         entries.append((f"t{T}", e, e.input_names(), e.output_names()))
+    errs = [m.err for m in mods.modules() if isinstance(m, LutLin)]
+    if errs:
+        print(f"   fit rel err vs INT4: mean {np.mean(errs):.4f} max {np.max(errs):.4f}", flush=True)
     name = name or f"chunk_L{layers[0]:02d}-{layers[-1]:02d}"
     mb = save_program(entries, OUT / f"{name}.aimodel")
     print(f"chunk {layers[0]}-{layers[-1]} in {time.time() - t0:.0f}s", flush=True)

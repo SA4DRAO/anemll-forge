@@ -546,22 +546,54 @@ def spec_one(eng, dr, ids, n_new, plain=False):
                       "drafter_ms_per_cycle": round(dr.t_run / max(len(acc), 1) * 1e3, 1), "ids": out})
 
 
+def evalkl(a):
+    """Teacher-forced next-token log-probs over --ids-file text (first --n tokens): --save ref.npy, or compare to --ref."""
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(str(Ck().d))
+    text = Path(a.text).read_text()
+    ids = tok(text, add_special_tokens=True)["input_ids"][:a.n]
+    eng = Engine(T=64)
+    lps = []
+    for i in range(0, len(ids), 64):
+        lg = eng.step(ids[i:i + 64]).astype(np.float64)
+        lg -= lg.max(1, keepdims=True)
+        lps.append((lg - np.log(np.exp(lg).sum(1, keepdims=True))).astype(np.float16))
+    lp = np.concatenate(lps)
+    if a.save:
+        np.save(a.save, lp)
+        print(json.dumps({"saved": a.save, "tokens": len(ids)}))
+        return
+    ref = np.load(a.ref).astype(np.float32)
+    lp = lp.astype(np.float32)
+    pr = np.exp(ref)
+    kl = (pr * (ref - lp)).sum(1)
+    nxt = np.array(ids[1:])
+    print(json.dumps({"out": str(OUT), "tokens": len(ids), "kl_mean": round(float(kl.mean()), 4),
+                      "kl_p99": round(float(np.quantile(kl, 0.99)), 3),
+                      "top1_agree": round(float((ref.argmax(1) == lp.argmax(1)).mean()), 4),
+                      "ref_nll": round(float(-ref[np.arange(len(nxt)), nxt].mean()), 4),
+                      "nll": round(float(-lp[np.arange(len(nxt)), nxt].mean()), 4)}))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["gen", "check", "bench", "spec"])
+    ap.add_argument("cmd", choices=["gen", "check", "bench", "spec", "evalkl"])
     ap.add_argument("--prompt", default="Write a haiku about the ocean.")
     ap.add_argument("--ids", default=None, help="JSON list of prompt token ids (instead of --prompt)")
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--rows", type=int, default=8)
     ap.add_argument("--chunks", type=int, default=1)
     ap.add_argument("--prompts", default=None)
+    ap.add_argument("--text", default=str(ROOT / "docs/QUANTIZATION.md"))
+    ap.add_argument("--save", default=None)
+    ap.add_argument("--ref", default=None)
     ap.add_argument("--plain", action="store_true")
     ap.add_argument("--long", action="store_true", help="long-context engine (segs + GPU attention)")
     ap.add_argument("--ctx", type=int, default=65536)
     ap.add_argument("--kv", default="f16", choices=["f16", "i8"])
     ap.add_argument("--prefill", type=int, default=64, help="rows per prefill call (a built entry)")
     a = ap.parse_args()
-    {"gen": gen, "check": check, "bench": bench, "spec": spec}[a.cmd](a)
+    {"gen": gen, "check": check, "bench": bench, "spec": spec, "evalkl": evalkl}[a.cmd](a)
 
 
 if __name__ == "__main__":
