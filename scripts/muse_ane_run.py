@@ -430,6 +430,20 @@ class Drafter:
         if len(pos):
             self.pending = (feats, pos)
 
+    def _topk(self, lg):
+        """Row-wise top-k indices, as a set (order unspecified, as argpartition's). A row's k-th largest value is >= the
+        smallest of k disjoint block maxima, so only the few dozen entries >= that bound need partitioning (~1 ms for
+        15 x 202048 vs ~18 ms for argpartition over the full rows)."""
+        k, (n, V) = self.topk, lg.shape
+        if V % k:
+            return np.argpartition(-lg, k, axis=1)[:, :k]
+        thr = lg.reshape(n, k, V // k).max(2).min(1)
+        cand = np.empty((n, k), np.intp)
+        for i in range(n):
+            idx = np.flatnonzero(lg[i] >= thr[i])
+            cand[i] = idx[np.argpartition(-lg[i, idx], k - 1)[:k]]
+        return cand
+
     def propose(self, anchor, p0):
         """Draft T - 1 tokens after `anchor` at position p0 (pending context rows go in with this call)."""
         T, R, W = self.T, self.R, self.W
@@ -458,7 +472,7 @@ class Drafter:
             self.pending = None
         lg = np.asarray(self.logits.np, np.float32)[1:T]
         hp = np.asarray(self.dout["hp"].np, np.float32).reshape(-1, T)[:, 1:T].T
-        cand = np.argpartition(-lg, self.topk, axis=1)[:, :self.topk]
+        cand = self._topk(lg)
         unary = np.take_along_axis(lg, cand, 1)
         prev, out = int(anchor), []
         for i in range(T - 1):
@@ -525,9 +539,8 @@ def spec_one(eng, dr, ids, n_new, plain=False):
             continue
         d = dr.propose(b, P)
         lg, tp = eng.step([b] + d, commit=0, want_taps=True)
-        tgt = lg.argmax(1)
-        k = 0
-        while k < 15 and d[k] == tgt[k]:
+        k = 0   # argmax only the rows the acceptance walk reaches (k + 1 of 16)
+        while k < 15 and d[k] == int(lg[k].argmax()):
             k += 1
         eng.commit(eng.v[16], k + 1)
         dr.add_context(tp[:k + 1], np.arange(P, P + k + 1))
@@ -540,7 +553,7 @@ def spec_one(eng, dr, ids, n_new, plain=False):
                 break
         if stop:
             break
-        b = int(tgt[k])
+        b = int(lg[k].argmax())
     t_dec = time.time() - t1
     return ({"prompt_tokens": len(ids), "prefill_s": round(t_pf, 2), "decode_tokens": len(out),
                       "decode_s": round(t_dec, 2), "decode_tok_s": round(len(out) / t_dec, 2), "cycles": len(acc),

@@ -119,7 +119,8 @@ class Core(nn.Module):
         super().__init__()
         self.L, self.C, self.eps = cfg["num_hidden_layers"], cfg["hidden_size"], float(cfg["rms_norm_eps"])
         self.F = len(cfg["dflash_config"]["target_layer_ids"]) * self.C
-        self.fc = lin(ck.quant("fc"), False)
+        # DRAFT_FC_INT4=1: keep the wide fc (5 x hidden inputs) in exact INT4 when the rest is a LUT format
+        self.fc = M.QLin(*ck.quant("fc")) if os.environ.get("DRAFT_FC_INT4") == "1" else lin(ck.quant("fc"), False)
         self.register_buffer("hidden_norm", torch.from_numpy(ck.raw("hidden_norm.weight").astype(np.float16)).view(1, -1, 1, 1))
         self.layers = nn.ModuleList(Layer(ck, cfg, i) for i in range(self.L))
         self.register_buffer("norm", torch.from_numpy(ck.raw("norm.weight").astype(np.float16)).view(1, -1, 1, 1))

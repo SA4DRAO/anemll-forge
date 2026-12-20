@@ -16,16 +16,18 @@ files, except the chunk-vs-reference error (2.3e-4, from a session log) and the 
 | | GPU (llama.cpp, Q4_K) | ANE, Meta INT4 exact | ANE, 3-bit GPTQ + INT4 drafter |
 |---|---|---|---|
 | plain decode | 9.66-9.72 | 8.04 | 11.57 |
-| + drafter, code | 14.14 | 19.34 | 24.16 |
-| + drafter, explain | 11.17 | 14.54 | 19.42 |
-| + drafter, list | 18.14 | 26.57 | 31.82 |
-| + drafter, story | 8.89 | 11.95 | 17.18 |
-| prompt reading | 238 (pp512) | 105-108 (165-172-token prompts) | 236-281 |
+| + drafter, code | 14.14 | 19.34 | 27.74 |
+| + drafter, explain | 11.17 | 14.54 | 22.41 |
+| + drafter, list | 18.14 | 26.57 | 36.58 |
+| + drafter, story | 8.89 | 11.95 | 19.80 |
+| prompt reading | 238 (pp512) | 105-108 (165-172-token prompts) | 229-268 |
 
 Drafter acceptance on the ANE (accepted drafts per 16-row cycle): INT4 exact code 2.88, explain 1.91, list 4.32, story 1.39. 3-bit GPTQ: code 2.32, explain 1.67, list 3.37, story 1.36.
 
-Per 16-row cycle: INT4 exact target 154.2 ms + drafter 24.9 ms; 3-bit GPTQ target 93.8 ms + drafter 22.7 ms.
-Measured wall time per cycle (decode time / cycles, code prompt) is higher: INT4 exact 200.7 ms; 3-bit GPTQ 137.4 ms. The difference (~20 ms per cycle) is host-side work (Python, the drafter's selector walk) outside the Neural Engine calls.
+Per 16-row cycle: INT4 exact target 154.2 ms + drafter 24.9 ms; 3-bit GPTQ target 93.9 ms + drafter 22.7 ms.
+Measured wall time per cycle (decode time / cycles, code prompt) is higher: INT4 exact 200.7 ms; 3-bit GPTQ 119.7 ms. The INT4 exact runs predate the host fix (drafter top-16 search: 18 ms -> 1 ms per cycle, commit after 4b4fb11), so their ~20 ms gap is host-side Python; the 3-bit runs include the fix.
+
+3-bit drafter instead (3-bit vector LUT, its wide fc layer kept INT4 so it compiles on the Neural Engine): code 28.21, explain 23.21, list 33.58, story 19.79 tok/s; drafter 17.5 ms per cycle, accepted code 2.24, explain 1.64, list 2.80, story 1.25. Slower on average than the INT4 drafter (fewer drafts accepted), so the INT4 drafter is the default.
 
 ### Long context (int8 cache, long-context engine)
 
@@ -113,9 +115,10 @@ context length. Run: `scripts/muse_ane_run.py spec --long --ctx N --kv f16|i8`.
 - Prompt reading is slower than the GPU (105-108 vs 238 tok/s for INT4 exact), and filling very long contexts takes
   hours. A faster multi-row attention kernel is the main remaining long-context speedup; a first matrix-instruction
   version was slower than the plain kernel and was dropped.
-- The drafter stays in exact INT4: the 3-bit drafter fails the Neural Engine compile (parts fall back, 95-120 ms per
-  cycle instead of 23 ms). Because the drafter was trained against the INT4 model, it is accepted a little less often
-  with the 3-bit model (code 2.32 vs 2.88 accepted drafts per cycle).
+- The default drafter is exact INT4. A fully 3-bit drafter fails the Neural Engine compile because of its wide `fc` layer
+  (33,280 inputs); with `fc` kept INT4 it compiles (`DRAFT_FC_INT4=1`) but is accepted less often, so it is slower on
+  average (see the generated note above). The drafter was trained against the INT4 model, so with the 3-bit model it is
+  accepted a little less often (code 2.32 vs 2.88 accepted drafts per cycle).
 - Compiling for the Neural Engine can leave Apple's compiler service holding gigabytes of memory and disk; on 2026-12-20
   it reached 15 GB and later compiles failed until it was killed (`sudo killall ANECompilerService` / `kill -9`).
 - Each first load compiles for ~3 minutes and adds ~13-15 GB to `~/Library/Caches/coreai-cache` on the internal disk

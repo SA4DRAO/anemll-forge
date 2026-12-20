@@ -140,7 +140,14 @@ def tables() -> str:
            + ("; 3-bit GPTQ target %.1f ms + drafter %.1f ms." % (vq3["code"]["target_ms_per_cycle"], vq3["code"]["drafter_ms_per_cycle"]) if vq3 else "."),
            "Measured wall time per cycle (decode time / cycles, code prompt) is higher: INT4 exact %.1f ms" % (1000 * ane["code"]["decode_s"] / ane["code"]["cycles"])
            + ("; 3-bit GPTQ %.1f ms" % (1000 * vq3["code"]["decode_s"] / vq3["code"]["cycles"]) if vq3 else "")
-           + ". The difference (~20 ms per cycle) is host-side work (Python, the drafter's selector walk) outside the Neural Engine calls."]
+           + ". The INT4 exact runs predate the host fix (drafter top-16 search: 18 ms -> 1 ms per cycle, commit after 4b4fb11), so"
+           " their ~20 ms gap is host-side Python; the 3-bit runs include the fix."]
+    d3 = {r["name"]: r for r in jl("ane_vq3_draft3_spec_bench.jsonl")}
+    if d3:
+        acc += ["", "3-bit drafter instead (3-bit vector LUT, its wide fc layer kept INT4 so it compiles on the Neural Engine): "
+                + ", ".join(f"{p} {d3[p]['decode_tok_s']:.2f}" for p in PROMPTS) + " tok/s; drafter %.1f ms per cycle, accepted "
+                % d3["code"]["drafter_ms_per_cycle"] + ", ".join(f"{p} {d3[p]['mean_accepted']:.2f}" for p in PROMPTS)
+                + ". Slower on average than the INT4 drafter (fewer drafts accepted), so the INT4 drafter is the default."]
     c = json.loads((D / "context_decode_i8.json").read_text())["data"]
     pts = sorted((int(k[1:k.index("_")]), v, c[k.replace("T8", "T16")]) for k, v in c.items() if k.endswith("_T8_ms"))
     ctx = ["", "| context position | " + " | ".join(f"{p:,}" for p, _, _ in pts) + " |",

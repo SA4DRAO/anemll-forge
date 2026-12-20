@@ -95,6 +95,18 @@ INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT 
   list 31.82 / story 17.18 tok/s; plain 11.57; target 93.8 ms + drafter 22.7 ms per cycle; prompt reading 236-281 tok/s.
   The 3-bit drafter fails the ANE compile (95-120 ms per cycle); kept as coreai-gptq3/drafter-vq3.aimodel, unused.
   Forge Qwen for comparison: 32 code / 17 prose / 58 JSON.
+- QUEUE (user 11:45: 'schedule as much work as possible, you're on your own today'):
+  [x] D2. 3-bit drafter fails only because of the wide fc; with fc INT4 it compiles (17.3 ms/cycle) but accepts less:
+      avg 26.20 vs 26.63 tok/s for the INT4 drafter. Default stays INT4 (coreai-gptq3/drafter.aimodel);
+      fc-INT4 variant kept as drafter-fcint4.aimodel.
+  [x] H. Host overhead: drafter top-16 argpartition was 18 ms/cycle -> exact block-max prefilter 1 ms (subagent found it).
+      3-bit + INT4 drafter now code 27.74 / explain 22.41 / list 36.58 / story 19.80; wall 119.7 ms/cycle.
+      TODO: re-measure INT4 exact with the fix when disk allows (its numbers predate it).
+  NOTE: Core AI cache entries break when other packages compile (chunks vs drafter): compile right before measuring;
+      on nilError delete that package's entry. Compiling 13 chunks needs ~20 GB free scratch on the internal disk.
+  [ ] L. Linux box (GTX 1650, ~/muse-lab): torch+CUDA venv, wikitext-2 -> independent GPTQ math check vs a reference
+      implementation; broader calibration set + held-out eval text for a GPTQ v2.
+  [ ] E (below) after the Linux move.
 - [ ] E. Long-context segs in 3-bit GPTQ. USER (11:40): start only after the Linux move finishes, i.e. when
   ~/muse-work/logs/move_to_linux.log has 'done Cyberpunk' and no move_to_linux.sh / rsync is running. Then:
   1) rsync ~/muse-work/coreai-gptq3 to the SSD muse-models/coreai-gptq3 and delete the internal copy;
