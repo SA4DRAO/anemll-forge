@@ -210,7 +210,7 @@ def test():
     for dtype in ("f16", "i8"):
         for L in (4096, 65536, 262144, 1048576):
             c = FullCache(1, 2, L, dtype=dtype)
-            for T in (1, 16):
+            for T in (1, 16, 64):
                 q = torch.randn(2, 16 * T, 128, dtype=torch.float16, device="mps")
                 c.attend(0, q, L - T, T)
                 torch.mps.synchronize()

@@ -248,7 +248,7 @@ class LongEngine:
         V = self.v[T]
         n, P = len(toks), self.pos
         commit = n if commit is None else commit
-        assert 0 < n <= T and P + T <= self.ctx, (P, T, self.ctx)
+        assert 0 < n <= T and P + n <= self.ctx, (P, n, self.ctx)
         e = self.embed_raw(toks)
         e = e / np.sqrt((e * e).mean(-1, keepdims=True) + self.c["rms_norm_eps"])
         x = np.zeros((self.hid, T), np.float32)
@@ -269,9 +269,12 @@ class LongEngine:
             if si < len(V["qkv"]):
                 tg = time.perf_counter()
                 qb, kb, vb = V["qkv"][si]
-                self.cache.write(si, P, np.asarray(kb.np), np.asarray(vb.np))
-                o = self.cache.attend(si, np.asarray(qb.np), P, T)
-                V["o"][si].np[...] = o.cpu().numpy()
+                self.cache.write(si, P, np.asarray(kb.np)[:, :n], np.asarray(vb.np)[:, :n])
+                # attention for the n real rows only (padding rows would cost as much as real ones)
+                q = np.asarray(qb.np).reshape(self.nkv, self.G, T, self.hd)[:, :, :n].reshape(self.nkv, self.G * n, self.hd)
+                o = np.zeros((self.nkv, self.G, T, self.hd), np.float32)
+                o[:, :, :n] = self.cache.attend(si, q, P, n).cpu().numpy().reshape(self.nkv, self.G, n, self.hd)
+                V["o"][si].np[...] = o.reshape(self.nkv, self.G * T, self.hd)
                 self.t_gpu += time.perf_counter() - tg
         self.t_run += time.perf_counter() - t0
         self.commit(V, commit)
@@ -472,7 +475,7 @@ def spec(a):
         jobs = json.loads(Path(a.prompts).read_text())
     else:
         jobs = {"prompt": json.loads(a.ids) if a.ids else tok.encode(a.prompt).ids}
-    eng = LongEngine(ctx=a.ctx, kv=a.kv) if a.long else Engine(Ts=[16, 64])
+    eng = LongEngine(ctx=a.ctx, kv=a.kv, Ts=(8, 16, 64)) if a.long else Engine(Ts=[16, 64])
     dr = Drafter(eng)
     print(f"loaded in {eng.load_s:.1f}s", flush=True)
     for name, ids in jobs.items():
@@ -493,6 +496,7 @@ def spec_one(eng, dr, ids, n_new, plain=False):
     t_pf = time.time() - t0
     b = int(lg[-1].argmax())
     out, acc = [], []
+    plain_now, n_plain = plain, 0
     t1 = time.time()
     eng.t_run = dr.t_run = 0.0
     while len(out) < n_new:
@@ -502,9 +506,17 @@ def spec_one(eng, dr, ids, n_new, plain=False):
         P = eng.pos
         if P + 16 > eng.ctx:
             break
-        if plain:
-            lg = eng.step([b], T=16)
-            acc.append(0)
+        # long context: the 16-row verify's attention grows ~8x faster with P than a 1-row step's (gpu_attn.py
+        # timings, per full layer: 0.9 + 1.69e-4 P ms vs 0.18 + 2.1e-5 P ms); draft only while it is cheaper per token
+        # sticky: plain steps feed the drafter no context, so once plain, stay plain (the gap only grows with P)
+        tpc = (sum(acc) + len(acc)) / len(acc) if acc else 2.5
+        nfull = 13 if isinstance(eng, LongEngine) else 0
+        spec_ms = 25 + 182 + nfull * (0.9 + 1.69e-4 * P)
+        plain_ms = 152 + nfull * (0.18 + 2.1e-5 * P)
+        plain_now = plain_now or bool(nfull and spec_ms / tpc > plain_ms)
+        if plain_now:
+            lg = eng.step([b], T=min(eng.Ts))
+            n_plain += 1
             b = int(lg[0].argmax())
             continue
         d = dr.propose(b, P)
@@ -528,7 +540,8 @@ def spec_one(eng, dr, ids, n_new, plain=False):
     t_dec = time.time() - t1
     return ({"prompt_tokens": len(ids), "prefill_s": round(t_pf, 2), "decode_tokens": len(out),
                       "decode_s": round(t_dec, 2), "decode_tok_s": round(len(out) / t_dec, 2), "cycles": len(acc),
-                      "mean_accepted": round(float(np.mean(acc)), 2), "tokens_per_cycle": round(len(out) / max(len(acc), 1), 2),
+                      "plain_steps": n_plain,
+                      "mean_accepted": round(float(np.mean(acc)), 2) if acc else 0, "tokens_per_cycle": round(len(out) / max(len(acc), 1), 2),
                       "target_ms_per_cycle": round(eng.t_run / max(len(acc), 1) * 1e3, 1),
                       "drafter_ms_per_cycle": round(dr.t_run / max(len(acc), 1) * 1e3, 1), "ids": out})
 
