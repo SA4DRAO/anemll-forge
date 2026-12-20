@@ -95,7 +95,12 @@ INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT 
   list 31.82 / story 17.18 tok/s; plain 11.57; target 93.8 ms + drafter 22.7 ms per cycle; prompt reading 236-281 tok/s.
   The 3-bit drafter fails the ANE compile (95-120 ms per cycle); kept as coreai-gptq3/drafter-vq3.aimodel, unused.
   Forge Qwen for comparison: 32 code / 17 prose / 58 JSON.
-- [ ] E. Long-context segs in the chosen quant.
+- [ ] E. Long-context segs in 3-bit GPTQ. USER (11:40): start only after the Linux move finishes, i.e. when
+  ~/muse-work/logs/move_to_linux.log has 'done Cyberpunk' and no move_to_linux.sh / rsync is running. Then:
+  1) rsync ~/muse-work/coreai-gptq3 to the SSD muse-models/coreai-gptq3 and delete the internal copy;
+  2) QUANT=gptq3 MUSE_OUT=<SSD>/coreai-gptq3 .venv-convert/bin/python coreai/muse_coreai_build.py segs --rows 8,16,64
+     (reuses the gptq3 head); 3) needle test + context sweep (int8 to 1M; try fp16 at 1M: 3-bit weights ~10 GB);
+  4) save data, make_charts.py, push. Watch ANECompilerService memory; if it balloons, ask the user to kill it.
 - [x] F. Muse review on the fast build -> MUSE_REVIEW.md. Valid findings fixed: per-cycle wall time vs ANE timings
   (~20 ms host overhead, now in the tables), over-broad provenance claim, GPTQ edge-case guard. Default reasoning effort
   is xhigh; use reasoning_effort='low' in apply_chat_template for short answers in the 4K window.
