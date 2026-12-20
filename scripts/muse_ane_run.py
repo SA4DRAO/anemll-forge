@@ -159,6 +159,140 @@ class Engine:
         self.pos += n
 
 
+class LongEngine:
+    """Long-context engine: ANE segments (coreai/muse_coreai_build.py segs) + the 13 full-attention layers' attention
+    on the GPU (scripts/gpu_attn.py) over a cache of up to `ctx` tokens (kv 'f16' or 'i8'). Same interface as Engine."""
+
+    def __init__(self, ctx=65536, Ts=(16, 64), kv="f16"):
+        import coreai_bridge as B
+        from gpu_attn import FullCache
+        self.B = B
+        self.meta = json.loads((OUT / "segs.json").read_text())
+        self.ck = Ck()
+        c = self.c = self.ck.cfg
+        self.Ts = list(Ts)
+        self.T, self.ctx, self.W = self.Ts[0], ctx, c["sliding_window"]
+        self.nkv, self.hd, self.hid = c["num_key_value_heads"], c["head_dim"], c["hidden_size"]
+        self.G = c["num_attention_heads"] // self.nkv
+        segs = [self.meta["segs"][k] for k in sorted(self.meta["segs"])]
+        assert [s["k"] for s in segs] == list(range(len(segs))), "build every segment first"
+        self.segs = segs
+        t0 = time.time()
+        fns, models = {}, []
+        for s in segs:                      # one package at a time, all entries (see Engine)
+            m = B.Model(OUT / s["file"], compute="ane")
+            for nm in s["entries"]:
+                fns[(id(m), nm)] = m.function(nm)
+            models.append(m)
+        hm = B.Model(OUT / self.meta["head"]["file"], compute="ane")
+        for nm in self.meta["head"]["entries"]:
+            fns[(id(hm), nm)] = hm.function(nm)
+        self.models, self.fns = models + [hm], fns
+        self.kv = []      # sliding layers: (k_in, v_in) shared by every T
+        self.v = {}
+        nf = sum(1 for s in segs if s["pre"] is not None)
+        for T in self.Ts:
+            shared, prev_y, plans, kvout, taps, qkv, obuf = None, None, [], [], [], [], []
+            li = 0
+            for si, (s, m) in enumerate(zip(segs, models)):
+                f = fns[(id(m), f"t{T}")]
+                if shared is None:
+                    shared = {n: f.buffer("input", n) for n in ("x", "cos", "sin", "mask_s")}
+                ins = {n: shared[n] for n in ("cos", "sin", "mask_s")}
+                ins["x"] = shared["x"] if prev_y is None else prev_y
+                if s["post"] is not None:
+                    ins["o"] = f.buffer("input", "o")
+                    obuf.append(ins["o"])
+                outs = {"y": f.buffer("output", "y")}
+                if s["pre"] is not None:
+                    for n in ("q", "kf", "vf"):
+                        outs[n] = f.buffer("output", n)
+                    qkv.append((outs["q"], outs["kf"], outs["vf"]))
+                for j in range(len(s["sliding"])):
+                    if len(self.kv) <= li:
+                        self.kv.append((f.buffer("input", f"k{j}"), f.buffer("input", f"v{j}"), True))
+                    ins[f"k{j}"], ins[f"v{j}"] = self.kv[li][0], self.kv[li][1]
+                    outs[f"kn{j}"], outs[f"vn{j}"] = f.buffer("output", f"kn{j}"), f.buffer("output", f"vn{j}")
+                    kvout.append((outs[f"kn{j}"], outs[f"vn{j}"]))
+                    li += 1
+                for j in s["taps"]:
+                    outs[f"tap{j}"] = f.buffer("output", f"tap{j}")
+                    taps.append(outs[f"tap{j}"])
+                binds = [f.bind(ins, outs)]
+                prev_y = outs["y"]
+                if si == len(segs) - 1:
+                    hf = fns[(id(hm), f"t{T}")]
+                    logits = hf.buffer("output", "logits")
+                    binds.append(hf.bind({"x": prev_y}, {"logits": logits}))
+                plans.append(B.Plan(binds))
+            self.v[T] = dict(inp=shared, kvout=kvout, taps=taps, y=prev_y, logits=logits, plans=plans, qkv=qkv, o=obuf)
+        self.cache = FullCache(nf, self.nkv, ctx, self.hd, dtype=kv)
+        eq, es, eo = self.ck.quant(PFX + "embed_tokens")
+        self.emb = (eq, es.astype(np.float32), eo.astype(np.float32))
+        self.t_run = self.t_ane = self.t_gpu = 0.0
+        self.load_s = time.time() - t0
+        self.reset()
+
+    def reset(self):
+        for k, v, _ in self.kv:
+            k.np[...] = 0
+            v.np[...] = 0
+        self.pos = 0
+        self.slot_pos = np.full(self.W, -10 ** 9)
+
+    embed_raw = Engine.embed_raw
+
+    def step(self, toks, commit=None, T=None, want_taps=False):
+        import torch
+        T = T or min(t for t in self.Ts if t >= len(toks))
+        V = self.v[T]
+        n, P = len(toks), self.pos
+        commit = n if commit is None else commit
+        assert 0 < n <= T and P + T <= self.ctx, (P, T, self.ctx)
+        e = self.embed_raw(toks)
+        e = e / np.sqrt((e * e).mean(-1, keepdims=True) + self.c["rms_norm_eps"])
+        x = np.zeros((self.hid, T), np.float32)
+        x[:, :n] = e.T
+        V["inp"]["x"].np[...] = x.reshape(1, self.hid, 1, T)
+        pos = np.arange(P, P + T)
+        cs, sn = rope_cs(pos, self.hd, self.c["rope_parameters"]["rope_theta"])
+        V["inp"]["cos"].np[...] = cs.numpy()
+        V["inp"]["sin"].np[...] = sn.numpy()
+        sp = self.slot_pos[None, :]
+        ok = (sp >= 0) & (sp < P) & (sp > pos[:, None] - self.W)
+        V["inp"]["mask_s"].np[...] = np.where(ok, 0, NEG)
+        t0 = time.perf_counter()
+        for si, plan in enumerate(V["plans"]):
+            ta = time.perf_counter()
+            plan.run()
+            self.t_ane += time.perf_counter() - ta
+            if si < len(V["qkv"]):
+                tg = time.perf_counter()
+                qb, kb, vb = V["qkv"][si]
+                self.cache.write(si, P, np.asarray(kb.np), np.asarray(vb.np))
+                o = self.cache.attend(si, np.asarray(qb.np), P, T)
+                V["o"][si].np[...] = o.cpu().numpy()
+                self.t_gpu += time.perf_counter() - tg
+        self.t_run += time.perf_counter() - t0
+        self.commit(V, commit)
+        lg = np.asarray(V["logits"].np, np.float32)[:n]
+        if want_taps:
+            tp = np.concatenate([np.asarray(t.np, np.float32).reshape(self.hid, T)[:, :n].T for t in V["taps"]], 1)
+            return lg, tp
+        return lg
+
+    def commit(self, V, n):
+        """Sliding rings get the first n rows; the full-layer cache already holds them (written at P during the step)."""
+        P = self.pos
+        if n:
+            for (k, v, _), (kn, vn) in zip(self.kv, V["kvout"]):
+                slots = (P + np.arange(n)) % self.W
+                k.np[:, slots] = np.asarray(kn.np)[:, :n]
+                v.np[:, slots] = np.asarray(vn.np)[:, :n]
+            self.slot_pos[(P + np.arange(n)) % self.W] = P + np.arange(n)
+        self.pos += n
+
+
 def tokenizer():
     from tokenizers import Tokenizer
     return Tokenizer.from_file(str(Ck().d / "tokenizer.json"))
@@ -338,7 +472,7 @@ def spec(a):
         jobs = json.loads(Path(a.prompts).read_text())
     else:
         jobs = {"prompt": json.loads(a.ids) if a.ids else tok.encode(a.prompt).ids}
-    eng = Engine(Ts=[16, 64])
+    eng = LongEngine(ctx=a.ctx, kv=a.kv) if a.long else Engine(Ts=[16, 64])
     dr = Drafter(eng)
     print(f"loaded in {eng.load_s:.1f}s", flush=True)
     for name, ids in jobs.items():
@@ -409,6 +543,9 @@ def main():
     ap.add_argument("--chunks", type=int, default=1)
     ap.add_argument("--prompts", default=None)
     ap.add_argument("--plain", action="store_true")
+    ap.add_argument("--long", action="store_true", help="long-context engine (segs + GPU attention)")
+    ap.add_argument("--ctx", type=int, default=65536)
+    ap.add_argument("--kv", default="f16", choices=["f16", "i8"])
     ap.add_argument("--prefill", type=int, default=64, help="rows per prefill call (a built entry)")
     a = ap.parse_args()
     {"gen": gen, "check": check, "bench": bench, "spec": spec}[a.cmd](a)

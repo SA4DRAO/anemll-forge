@@ -139,7 +139,8 @@ class Layer(nn.Module):
             den = den + e.sum(-1, keepdim=True)
         return num / den
 
-    def forward(self, x, cos, sin, mask, kh, vh):
+    def pre(self, x, cos, sin):
+        """-> qg (nkv, G*T, hd) rows (g, t), kt / vt (nkv, T, hd)."""
         T = x.shape[-1]
         nh, nkv, hd = self.nh, self.nkv, self.hd
         G = nh // nkv
@@ -152,17 +153,72 @@ class Layer(nn.Module):
             c3, s3 = cos.reshape(T, 1, hd), sin.reshape(T, 1, hd)
             rot = lambda t: torch.cat([-t[..., hd // 2:], t[..., :hd // 2]], -1)
             q, k = q * c3 + rot(q) * s3, k * c3 + rot(k) * s3
-        kt, vt = k.permute(1, 0, 2), v.permute(1, 0, 2)                                  # (nkv, T, hd)
         qg = q.reshape(T, nkv, G, hd).permute(1, 2, 0, 3).reshape(nkv, G * T, hd)
-        o = self.attend(qg, kt, vt, kh, vh, mask, T)                                     # (nkv, G*T, hd)
+        return qg, k.permute(1, 0, 2), v.permute(1, 0, 2)
+
+    def post(self, x, o):
+        """x: this layer's residual input, o (nkv, G*T, hd) attention output -> the layer's output."""
+        T = x.shape[-1]
+        nh, nkv, hd = self.nh, self.nkv, self.hd
+        G = nh // nkv
+        h = rms_c(x, self.input_laye, self.eps)
         o = o.reshape(nkv, G, T, hd).permute(2, 0, 1, 3).reshape(T, nh * hd)
         o = o.transpose(0, 1).reshape(1, nh * hd, 1, T)
         o = o * torch.sigmoid(self.g(h))
         x = x + rms_c(self.o(o), self.post_atte, self.peps)
         h2 = rms_c(x, self.pre_feed, self.eps)
         a = silu(self.gate(h2)) * self.up(h2)
-        x = x + rms_c(self.down(a), self.post_feed, self.peps)
-        return x, kt, vt
+        return x + rms_c(self.down(a), self.post_feed, self.peps)
+
+    def forward(self, x, cos, sin, mask, kh, vh):
+        qg, kt, vt = self.pre(x, cos, sin)
+        o = self.attend(qg, kt, vt, kh, vh, mask, x.shape[-1])
+        return self.post(x, o), kt, vt
+
+
+class Seg(nn.Module):
+    """Long-context segment: [post-attention half of full layer F] + sliding layers + [pre-attention half of the next
+    full layer]. The full layers' attention runs outside (scripts/gpu_attn.py), so nothing here depends on the context
+    length. Inputs x (the residual entering F, or the embedding), o (F's attention output), cos, sin, mask_s, k<j> /
+    v<j> (sliding rings); outputs y (the residual entering the next full layer, or the last hidden state), q / kf / vf
+    (its q (nkv, G*T, hd), k / v (nkv, T, hd)), kn<j> / vn<j>, tap<j>."""
+
+    def __init__(self, post, sliding: nn.ModuleList, pre, T: int):
+        super().__init__()
+        self.postl, self.sl, self.prel, self.T = post, sliding, pre, T
+        self.W = CFG["sliding_window"]
+        self.taps = [j for j, l in enumerate(sliding) if l.i in TAPS]
+
+    def input_names(self):
+        return ["x"] + (["o"] if self.postl is not None else []) + ["cos", "sin", "mask_s"] + \
+            [f"{s}{j}" for j in range(len(self.sl)) for s in "kv"]
+
+    def output_names(self):
+        return ["y"] + (["q", "kf", "vf"] if self.prel is not None else []) + \
+            [f"{s}n{j}" for j in range(len(self.sl)) for s in "kv"] + [f"tap{j}" for j in self.taps]
+
+    def forward(self, x, *args):
+        if self.postl is not None:
+            o, args = args[0], args[1:]
+            x = self.postl.post(x, o)
+        cos, sin, mask_s, kv = args[0], args[1], args[2], args[3:]
+        outs, taps = [], []
+        for j, layer in enumerate(self.sl):
+            x, kt, vt = layer(x, cos, sin, mask_s, kv[2 * j], kv[2 * j + 1])
+            outs += [kt, vt]
+            if j in self.taps:
+                taps.append(x * 1)
+        pre = list(self.prel.pre(x, cos, sin)) if self.prel is not None else []
+        return (x * 1, *pre, *outs, *taps)
+
+    def example(self):
+        T, hd, nkv, nh = self.T, CFG["head_dim"], CFG["num_key_value_heads"], CFG["num_attention_heads"]
+        z = lambda *s: torch.zeros(*s, dtype=torch.float16)
+        ex = [z(1, CFG["hidden_size"], 1, T)] + ([z(nkv, nh // nkv * T, hd)] if self.postl is not None else [])
+        ex += [z(T, hd), z(T, hd), z(T, self.W)]
+        for _ in self.sl:
+            ex += [z(nkv, self.W, hd), z(nkv, self.W, hd)]
+        return tuple(ex)
 
 
 TAPS = (1, 13, 25, 37, 49)   # DFlash-2 drafter features: residual after these layers (0-based)
@@ -287,6 +343,28 @@ def build_chunk(ck, layers, ctx, rows, name=None):
             "entries": [x[0] for x in entries], "taps": entries[0][1].taps, "mb": round(mb)}
 
 
+def build_seg(ck, k, rows):
+    """Segment k: post of full layer 4k-1 (k > 0), sliding layers 4k..4k+2, pre of full layer 4k+3 (if it exists)."""
+    t0 = time.time()
+    KNOWN.clear()
+    n = CFG["num_hidden_layers"]
+    post = Layer(ck, 4 * k - 1).eval().to(torch.float16) if k > 0 else None
+    sl = nn.ModuleList(Layer(ck, i) for i in range(4 * k, min(4 * k + 3, n))).eval().to(torch.float16)
+    pre = Layer(ck, 4 * k + 3).eval().to(torch.float16) if 4 * k + 3 < n else None
+    for l in [post, pre, *sl]:
+        assert l is None or l.sliding == (l.i % 4 != 3), l.i
+    entries = []
+    for T in rows:
+        e = Seg(post, sl, pre, T)
+        entries.append((f"t{T}", e, e.input_names(), e.output_names()))
+    name = f"seg_{k:02d}"
+    mb = save_program(entries, OUT / f"{name}.aimodel")
+    print(f"{name} in {time.time() - t0:.0f}s", flush=True)
+    return {"file": f"{name}.aimodel", "k": k, "post": None if post is None else post.i, "sliding": [l.i for l in sl],
+            "pre": None if pre is None else pre.i, "entries": [x[0] for x in entries], "taps": entries[0][1].taps,
+            "inputs": entries[0][1].input_names(), "outputs": entries[0][1].output_names(), "mb": round(mb)}
+
+
 def build_head(ck, rows):
     t0 = time.time()
     KNOWN.clear()
@@ -303,7 +381,7 @@ def build_head(ck, rows):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["chunk", "head", "all"])
+    ap.add_argument("cmd", choices=["chunk", "head", "all", "segs"])
     ap.add_argument("layers", nargs="?", default="0-3")
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--rows", default="8")
@@ -312,6 +390,24 @@ def main():
     ck = Ck()
     CFG.update(ck.cfg)
     rows = [int(r) for r in a.rows.split(",")]
+    if a.cmd == "segs":   # long-context layout: OUT/segs.json, packages seg_00..seg_13 + head
+        sp = OUT / "segs.json"
+        meta = json.loads(sp.read_text()) if sp.exists() else {}
+        if meta.get("rows") != rows:
+            meta = {"rows": rows, "segs": {}}
+        todo = [int(v) for v in a.layers.split(",")] if a.layers != "0-3" else list(range(CFG["num_hidden_layers"] // 4 + 1))
+        with torch.no_grad():
+            for k in todo:
+                meta["segs"][f"{k:02d}"] = build_seg(ck, k, rows)
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                sp.write_text(json.dumps(meta, indent=1))
+                gc.collect()
+            if not (OUT / "head.aimodel").exists() or set(json.loads((OUT / "muse_build.json").read_text())["head"]["entries"]) < {f"t{r}" for r in rows} | {"r16"}:
+                meta["head"] = build_head(ck, rows)
+            else:
+                meta["head"] = json.loads((OUT / "muse_build.json").read_text())["head"]
+            sp.write_text(json.dumps(meta, indent=1))
+        return
     meta_p = OUT / "muse_build.json"
     meta = json.loads(meta_p.read_text()) if meta_p.exists() else {"chunks": {}, "ctx": a.ctx, "rows": rows}
     if meta.get("ctx") != a.ctx or meta.get("rows") != rows:
