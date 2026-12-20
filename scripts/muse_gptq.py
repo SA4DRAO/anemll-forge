@@ -28,8 +28,16 @@ GOUT = Path(os.environ.get("GPTQ_OUT", "/Volumes/MacOS External Drive/muse-model
 torch.set_grad_enabled(False)
 
 
-def calib_ids(n_seq, L, tok):
-    """n_seq sequences of L tokens (BOS + text) from this repo's docs and code, interleaved."""
+def calib_ids(n_seq, L, tok, extra=()):
+    """n_seq sequences of L tokens (BOS + text): from this repo's docs and code, interleaved; with extra text files, half
+    of the sequences come from those files instead."""
+    if extra:
+        ids = []
+        for f in extra:
+            ids += tok(Path(f).read_text(), add_special_tokens=False)["input_ids"]
+        n_x = n_seq // 2
+        step = len(ids) // n_x
+        return [[200000] + ids[i * step:i * step + L - 1] for i in range(n_x)] + calib_ids(n_seq - n_x, L, tok)
     files = sorted(p for p in ROOT.rglob("*") if p.suffix in (".md", ".py") and ".venv" not in p.parts and "vendor" not in p.parts)
     md = [p for p in files if p.suffix == ".md"]
     py = [p for p in files if p.suffix == ".py"]
@@ -180,13 +188,14 @@ def main():
     ap.add_argument("--len", type=int, default=512)
     ap.add_argument("--layers", default=None, help="e.g. 0-51 (default all)")
     ap.add_argument("--head", action="store_true")
+    ap.add_argument("--calib", nargs="*", default=[], help="extra calibration text files (half of the sequences)")
     a = ap.parse_args()
     from transformers import AutoTokenizer
     ck = Ck()
     c = ck.cfg
     tok = AutoTokenizer.from_pretrained(str(ck.d))
     GOUT.mkdir(parents=True, exist_ok=True)
-    seqs = calib_ids(a.seqs, a.len, tok)
+    seqs = calib_ids(a.seqs, a.len, tok, a.calib)
     n_layers = c["num_hidden_layers"]
     lo, hi = (0, n_layers - 1) if a.layers is None else (int(v) for v in a.layers.split("-"))
     xs = [rms(torch.from_numpy(ck.embed(s)).to(DEV), c["rms_norm_eps"]) for s in seqs]

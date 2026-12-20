@@ -104,8 +104,12 @@ INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT 
       TODO: re-measure INT4 exact with the fix when disk allows (its numbers predate it).
   NOTE: Core AI cache entries break when other packages compile (chunks vs drafter): compile right before measuring;
       on nilError delete that package's entry. Compiling 13 chunks needs ~20 GB free scratch on the internal disk.
-  [ ] L. Linux box (GTX 1650, ~/muse-lab): torch+CUDA venv, wikitext-2 -> independent GPTQ math check vs a reference
-      implementation; broader calibration set + held-out eval text for a GPTQ v2.
+  [x] L. Linux box (GTX 1650, ~/muse-lab, torch 2.16+cu132): scripts/check_gptq_reference.py runs the real gptq() vs a
+      float64 textbook GPTQ (explicit inverse, rank-1 eliminations): index agreement 0.9997-1.0, GPTQ < RTN: PASS.
+      WikiText-2 raw -> ~/muse-work/data (HF login on the Linux box is expired; fetched with token=False).
+  [ ] V2. GPTQ v2 (background, starts when gguf has left the SSD): 96 x 512 calibration, half WikiText-2 train, -> SSD
+      muse-models/gptq-v2. Then build QUANT=gptq3 with GPTQ_OUT=gptq-v2, KL vs INT4 on docs text (same ref) and NLL
+      on WikiText-2 test vs v1. Keep whichever is better for the long-context build.
   [ ] E (below) after the Linux move.
 - [ ] E. Long-context segs in 3-bit GPTQ. USER (11:40): start only after the Linux move finishes, i.e. when
   ~/muse-work/logs/move_to_linux.log has 'done Cyberpunk' and no move_to_linux.sh / rsync is running. Then:
