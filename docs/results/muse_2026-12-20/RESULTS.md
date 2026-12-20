@@ -15,19 +15,19 @@ files, except the chunk-vs-reference error (2.3e-4, from a session log) and the 
 
 | | GPU (llama.cpp, Q4_K) | ANE, Meta INT4 exact | ANE, 3-bit GPTQ + INT4 drafter |
 |---|---|---|---|
-| plain decode | 9.66-9.72 | 8.04 | 11.57 |
-| + drafter, code | 14.14 | 19.34 | 27.74 |
-| + drafter, explain | 11.17 | 14.54 | 22.41 |
-| + drafter, list | 18.14 | 26.57 | 36.58 |
-| + drafter, story | 8.89 | 11.95 | 19.80 |
-| prompt reading | 238 (pp512) | 105-108 (165-172-token prompts) | 229-268 |
+| plain decode | 9.66-9.72 | 8.04 | 11.56 |
+| + drafter, code | 14.14 | 19.34 | 30.20 |
+| + drafter, explain | 11.17 | 14.54 | 25.47 |
+| + drafter, list | 18.14 | 26.57 | 42.61 |
+| + drafter, story | 8.89 | 11.95 | 18.35 |
+| prompt reading | 238 (pp512) | 105-108 (165-172-token prompts) | 232-272 |
 
-Drafter acceptance on the ANE (accepted drafts per 16-row cycle): INT4 exact code 2.88, explain 1.91, list 4.32, story 1.39. 3-bit GPTQ: code 2.32, explain 1.67, list 3.37, story 1.36.
+Drafter acceptance on the ANE (accepted drafts per 16-row cycle): INT4 exact code 2.88, explain 1.91, list 4.32, story 1.39. 3-bit GPTQ: code 2.61, explain 2.03, list 4.09, story 1.19.
 
 Per 16-row cycle: INT4 exact target 154.2 ms + drafter 24.9 ms; 3-bit GPTQ target 93.9 ms + drafter 22.7 ms.
-Measured wall time per cycle (decode time / cycles, code prompt) is higher: INT4 exact 200.7 ms; 3-bit GPTQ 119.7 ms. The INT4 exact runs predate the host fix (drafter top-16 search: 18 ms -> 1 ms per cycle, commit after 4b4fb11), so their ~20 ms gap is host-side Python; the 3-bit runs include the fix.
+Measured wall time per cycle (decode time / cycles, code prompt) is higher: INT4 exact 200.7 ms; 3-bit GPTQ 119.6 ms. The INT4 exact runs predate the host fix (drafter top-16 search: 18 ms -> 1 ms per cycle, commit after 4b4fb11), so their ~20 ms gap is host-side Python; the 3-bit runs include the fix.
 
-3-bit drafter instead (3-bit vector LUT, its wide fc layer kept INT4 so it compiles on the Neural Engine): code 28.21, explain 23.21, list 33.58, story 19.79 tok/s; drafter 17.5 ms per cycle, accepted code 2.24, explain 1.64, list 2.80, story 1.25. Slower on average than the INT4 drafter (fewer drafts accepted), so the INT4 drafter is the default.
+3-bit drafter instead (3-bit vector LUT, its wide fc layer kept INT4 so it compiles on the Neural Engine; measured with the GPTQ v1 model): code 28.21, explain 23.21, list 33.58, story 19.79 tok/s; drafter 17.5 ms per cycle, accepted code 2.24, explain 1.64, list 2.80, story 1.25. Slower on average than the INT4 drafter (fewer drafts accepted), so the INT4 drafter is the default.
 
 ### Long context (int8 cache, long-context engine)
 
@@ -55,7 +55,10 @@ Next-token distributions on 1024 tokens of docs/QUANTIZATION.md (not in the GPTQ
 | build | mean KL | p99 KL | top-1 agreement | NLL (INT4 = 2.3124) |
 |---|---|---|---|---|
 | 3-bit, plain rounding | 0.2104 | 0.999 | 81.0% | 2.462 (+6.5%) |
-| 3-bit, GPTQ | 0.0674 | 0.392 | 87.9% | 2.3399 (+1.2%) |
+| 3-bit, GPTQ v1 (48 x 512, repo text) | 0.0674 | 0.392 | 87.9% | 2.3399 (+1.2%) |
+| 3-bit, GPTQ v2 (96 x 512, half WikiText-2) | 0.0644 | 0.458 | 88.9% | 2.3339 (+0.9%) |
+
+WikiText-2 raw test, first 2048 tokens (held out; v2's calibration used WikiText-2 train): NLL v1 1.8793, v2 1.8048 (-4.0%). v2 is the default build (decode speeds above are v2).
 <!-- auto:end -->
 
 ![decode speed](charts/decode_speed.png)
@@ -88,8 +91,9 @@ Muse Glimmer reviewed this write-up and two scripts on the fast build: [MUSE_REV
 ## How it works
 - `coreai/muse_coreai_build.py`: 13 packages of 4 layers + the head, entries for 8, 16 and 64 rows.
   `QUANT=int4|lut4|vq3|vq2` picks the weight format; `segs` builds the long-context layout.
-- `scripts/muse_gptq.py`: GPTQ (act-order) from Meta's INT4 weights into the 3-bit formats, calibrated on 48 x 512
-  tokens of this repo's docs and code; `QUANT=gptq3` builds packages from its output.
+- `scripts/muse_gptq.py`: GPTQ (act-order) from Meta's INT4 weights into the 3-bit formats. The default build (v2) is
+  calibrated on 96 x 512 tokens, half WikiText-2 train and half this repo's docs and code (`--calib`); `QUANT=gptq3`
+  builds packages from its output. `scripts/check_gptq_reference.py` checks it against a float64 textbook GPTQ.
 - `coreai/muse_drafter_build.py`: the drafter, same formats.
 - `scripts/muse_ane_run.py`: host runtime (KV caches, masks, the drafter's selector walk): `gen`, `spec`, `check`,
   `bench`, `evalkl`. `scripts/gpu_attn.py`: the long-context attention kernel.

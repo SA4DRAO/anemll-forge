@@ -1,0 +1,1 @@
+{"text": "WikiText-2 raw test, first 2048 tokens", "v1_nll": 1.8793, "v2_nll": 1.8048, "kl_v1_to_v2": 0.2276, "top1_agree_v1_v2": 0.8657, "tokens": 2048}

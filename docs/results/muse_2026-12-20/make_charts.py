@@ -144,7 +144,7 @@ def tables() -> str:
            " their ~20 ms gap is host-side Python; the 3-bit runs include the fix."]
     d3 = {r["name"]: r for r in jl("ane_vq3_draft3_spec_bench.jsonl")}
     if d3:
-        acc += ["", "3-bit drafter instead (3-bit vector LUT, its wide fc layer kept INT4 so it compiles on the Neural Engine): "
+        acc += ["", "3-bit drafter instead (3-bit vector LUT, its wide fc layer kept INT4 so it compiles on the Neural Engine; measured with the GPTQ v1 model): "
                 + ", ".join(f"{p} {d3[p]['decode_tok_s']:.2f}" for p in PROMPTS) + " tok/s; drafter %.1f ms per cycle, accepted "
                 % d3["code"]["drafter_ms_per_cycle"] + ", ".join(f"{p} {d3[p]['mean_accepted']:.2f}" for p in PROMPTS)
                 + ". Slower on average than the INT4 drafter (fewer drafts accepted), so the INT4 drafter is the default."]
@@ -164,12 +164,17 @@ def tables() -> str:
                  f"{'found' if r['found'] else 'NOT found'}; prompt reading {r['prefill_tok_s']} tok/s, decode {r['decode_tok_s']} tok/s."
                  for r in n]
     kl = [("3-bit, plain rounding", r) for r in jl("kl_vq3_vs_int4.jsonl")] + \
-         [("3-bit, GPTQ", r) for r in jl("kl_gptq3_vs_int4.jsonl")]
+         [("3-bit, GPTQ v1 (48 x 512, repo text)", r) for r in jl("kl_gptq3_vs_int4.jsonl")] + \
+         [("3-bit, GPTQ v2 (96 x 512, half WikiText-2)", r) for r in jl("kl_gptq3v2_vs_int4.jsonl")]
     kq = ["", "### 3-bit quality vs exact INT4", "",
           f"Next-token distributions on {kl[0][1]['tokens']} tokens of docs/QUANTIZATION.md (not in the GPTQ calibration set)."
           if kl else "", "", "| build | mean KL | p99 KL | top-1 agreement | NLL (INT4 = %s) |" % (kl[0][1]["ref_nll"] if kl else ""),
           "|---|---|---|---|---|"] + [f"| {n} | {r['kl_mean']} | {r['kl_p99']} | {r['top1_agree']:.1%} | {r['nll']} "
           f"(+{r['nll'] / r['ref_nll'] - 1:.1%}) |" for n, r in kl] if kl else []
+    wk = json.loads((D / "wikitext_v1_vs_v2.json").read_text()) if (D / "wikitext_v1_vs_v2.json").exists() else None
+    if wk:
+        kq += ["", f"{wk['text']} (held out; v2's calibration used WikiText-2 train): NLL v1 {wk['v1_nll']}, v2 {wk['v2_nll']} "
+               f"({wk['v2_nll'] / wk['v1_nll'] - 1:+.1%}). v2 is the default build (decode speeds above are v2)."]
     return "\n".join(["### Decode speed (tokens/s)", ""] + rows + acc +
                      ["", "### Long context (int8 cache, long-context engine)"] + ctx +
                      ["", "### Neural Engine time per 4-layer chunk by weight format"] + fm + nd + kq)

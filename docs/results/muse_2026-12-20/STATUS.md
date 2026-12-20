@@ -107,14 +107,15 @@ INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT 
   [x] L. Linux box (GTX 1650, ~/muse-lab, torch 2.16+cu132): scripts/check_gptq_reference.py runs the real gptq() vs a
       float64 textbook GPTQ (explicit inverse, rank-1 eliminations): index agreement 0.9997-1.0, GPTQ < RTN: PASS.
       WikiText-2 raw -> ~/muse-work/data (HF login on the Linux box is expired; fetched with token=False).
-  [ ] V2. GPTQ v2 (background, starts when gguf has left the SSD): 96 x 512 calibration, half WikiText-2 train, -> SSD
-      muse-models/gptq-v2. Then build QUANT=gptq3 with GPTQ_OUT=gptq-v2, KL vs INT4 on docs text (same ref) and NLL
-      on WikiText-2 test vs v1. Keep whichever is better for the long-context build.
+  [x] V2. GPTQ v2 (96 x 512, half WikiText-2 train) -> SSD gptq-v2, packages SSD coreai-gptq3v2 (default build now,
+      with drafter.aimodel = INT4, drafter-fcint4.aimodel). Docs KL vs INT4 0.0644 (v1 0.0674), top-1 88.9%, NLL +0.9%;
+      WikiText-2 test NLL 1.805 vs v1 1.879. Speed (INT4 drafter): code 30.20 / explain 25.47 / list 42.61 / story 18.35.
+      v1 packages deleted from the internal disk (rebuildable from gptq-vq3 on the Linux box).
   [ ] E (below) after the Linux move.
 - [ ] E. Long-context segs in 3-bit GPTQ. USER (11:40): start only after the Linux move finishes, i.e. when
   ~/muse-work/logs/move_to_linux.log has 'done Cyberpunk' and no move_to_linux.sh / rsync is running. Then:
-  1) rsync ~/muse-work/coreai-gptq3 to the SSD muse-models/coreai-gptq3 and delete the internal copy;
-  2) QUANT=gptq3 MUSE_OUT=<SSD>/coreai-gptq3 .venv-convert/bin/python coreai/muse_coreai_build.py segs --rows 8,16,64
+  1) (done: v2 build already on the SSD at muse-models/coreai-gptq3v2)
+  2) QUANT=gptq3 GPTQ_OUT=<SSD>/gptq-v2 MUSE_OUT=<SSD>/coreai-gptq3v2 .venv-convert/bin/python coreai/muse_coreai_build.py segs --rows 8,16,64
      (reuses the gptq3 head); 3) needle test + context sweep (int8 to 1M; try fp16 at 1M: 3-bit weights ~10 GB);
   4) save data, make_charts.py, push. Watch ANECompilerService memory; if it balloons, ask the user to kill it.
 - [x] F. Muse review on the fast build -> MUSE_REVIEW.md. Valid findings fixed: per-cycle wall time vs ANE timings
