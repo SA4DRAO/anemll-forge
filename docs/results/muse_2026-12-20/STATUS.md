@@ -83,11 +83,18 @@ INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT 
 - [x] C. GPTQ (scripts/muse_gptq.py, act-order; calibration 48 x 512 tokens of repo docs/code from the INT4 model) ->
   builder QUANT=gptq3 (~/muse-work/coreai-gptq3, internal disk; SSD is full). KL vs INT4: 0.210 -> 0.067, top-1 81% -> 88%,
   NLL +6.5% -> +1.2%. Without act-order GPTQ lost to plain rounding on down_proj. KL text is not in the calibration set.
-- BLOCKER (08:40-09:30): ANECompilerService (root) grew to 15 GB RSS while idle and the disk lost ~18 GB during compiles;
+- RESOLVED BLOCKER (08:40-10:50, user killed the service): ANECompilerService (root) grew to 15 GB RSS while idle and the disk lost ~18 GB during compiles;
   compiles fail ("No space left" / "Failed to allocate memory for file backing"), then cache entries give nilError.
   Before retrying: `ps aux | grep ANECompiler` must show it gone or small, and `df -h` > 25 GB free. Then delete the
   gptq3 chunk cache entries and run spec + gen with MUSE_OUT=~/muse-work/coreai-gptq3. A restart clears it.
-- [ ] D. (drafter built: coreai-vq3/drafter.aimodel 1255 MB) Drafter in vq3 + spec benchmark on the 4 chat prompts (target: Forge Qwen 32 code / 17 prose / 58 JSON).
+- MOVE (user, 11:00): ~/muse-work/move_to_linux.sh (background) moves SSD gguf, gptq-vq3, coreai-vq3, probe -> Linux
+  ~/models/muse-archive, then Games/Cyberpunk 2077 -> Linux ~/games. Tailscale is relayed (DERP bom), ~1.5 MB/s, ~20 h.
+  Re-run the script if it stops (resumes). When gguf is gone from the SSD: move ~/muse-work/coreai-gptq3 to the SSD
+  (rsync, then delete the internal copy) to free 11 GB internal.
+- [x] D. Speed (after the compiler service was killed, 10:50): 3-bit GPTQ + INT4 drafter code 24.16 / explain 19.42 /
+  list 31.82 / story 17.18 tok/s; plain 11.57; target 93.8 ms + drafter 22.7 ms per cycle; prompt reading 236-281 tok/s.
+  The 3-bit drafter fails the ANE compile (95-120 ms per cycle); kept as coreai-gptq3/drafter-vq3.aimodel, unused.
+  Forge Qwen for comparison: 32 code / 17 prose / 58 JSON.
 - [ ] E. Long-context segs in the chosen quant.
 - [ ] F. Muse Glimmer reviews the work (RESULTS.md + key scripts) on the fast build; save the review.
 - [ ] G. Update RESULTS.md, commit.

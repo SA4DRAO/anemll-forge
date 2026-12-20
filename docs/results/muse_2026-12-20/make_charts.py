@@ -71,7 +71,7 @@ def chart_decode():
     series = [("GPU, llama.cpp (Meta INT4 as Q4_K)", [sum(gpu_plain) / 4] + [gpu[("dflash", p)]["decode_tok_s"] for p in PROMPTS], C[0]),
               ("Neural Engine, Meta INT4 exact", [plain_ane] + [ane[p]["decode_tok_s"] for p in PROMPTS], C[1])]
     if vq3:
-        series.append(("Neural Engine, 3-bit (vq3)", [plain_vq3] + [vq3[p]["decode_tok_s"] if p in vq3 else None for p in PROMPTS], C[2]))
+        series.append(("Neural Engine, 3-bit GPTQ (+ INT4 drafter)", [plain_vq3] + [vq3[p]["decode_tok_s"] if p in vq3 else None for p in PROMPTS], C[2]))
     fig, ax = plt.subplots(figsize=(9, 4.6), dpi=150)
     bars(ax, cats, series)
     style(ax, "tokens / s (greedy)")
@@ -120,7 +120,7 @@ def chart_formats():
 
 def tables() -> str:
     gpu, ane, vq3, plain_ane, plain_vq3, gpu_plain = data()
-    rows = ["| | GPU (llama.cpp, Q4_K) | ANE, Meta INT4 exact |" + (" ANE, 3-bit vq3 |" if vq3 else ""),
+    rows = ["| | GPU (llama.cpp, Q4_K) | ANE, Meta INT4 exact |" + (" ANE, 3-bit GPTQ + INT4 drafter |" if vq3 else ""),
             "|---|---|---|" + ("---|" if vq3 else "")]
     rows.append(f"| plain decode | {min(gpu_plain):.2f}-{max(gpu_plain):.2f} | {plain_ane:.2f} |" + (f" {plain_vq3:.2f} |" if vq3 else ""))
     for p in PROMPTS:
@@ -131,9 +131,13 @@ def tables() -> str:
     pf = [ane[p]["prompt_tokens"] / ane[p]["prefill_s"] for p in PROMPTS]
     lb = {r["n_prompt"]: r for r in json.loads((D / "llama_bench.json").read_text()) if r.get("n_gen") == 0}
     rows.append(f"| prompt reading | {lb[512]['avg_ts']:.0f} (pp512) | {min(pf):.0f}-{max(pf):.0f} (165-172-token prompts) |"
-                + (" |" if vq3 else ""))
-    acc = ["", "Drafter acceptance on the ANE (accepted drafts per 16-row cycle): " +
-           ", ".join(f"{p} {ane[p]['mean_accepted']:.2f}" for p in PROMPTS) + "."]
+                + (" {:.0f}-{:.0f} |".format(*(f(vq3[p]["prompt_tokens"] / vq3[p]["prefill_s"] for p in PROMPTS) for f in (min, max)))
+                   if vq3 else ""))
+    acc = ["", "Drafter acceptance on the ANE (accepted drafts per 16-row cycle): INT4 exact " +
+           ", ".join(f"{p} {ane[p]['mean_accepted']:.2f}" for p in PROMPTS) + "." +
+           (" 3-bit GPTQ: " + ", ".join(f"{p} {vq3[p]['mean_accepted']:.2f}" for p in PROMPTS) + "." if vq3 else ""),
+           "", "Per 16-row cycle: INT4 exact target %.1f ms + drafter %.1f ms" % (ane["code"]["target_ms_per_cycle"], ane["code"]["drafter_ms_per_cycle"])
+           + ("; 3-bit GPTQ target %.1f ms + drafter %.1f ms." % (vq3["code"]["target_ms_per_cycle"], vq3["code"]["drafter_ms_per_cycle"]) if vq3 else ".")]
     c = json.loads((D / "context_decode_i8.json").read_text())["data"]
     pts = sorted((int(k[1:k.index("_")]), v, c[k.replace("T8", "T16")]) for k, v in c.items() if k.endswith("_T8_ms"))
     ctx = ["", "| context position | " + " | ".join(f"{p:,}" for p, _, _ in pts) + " |",
