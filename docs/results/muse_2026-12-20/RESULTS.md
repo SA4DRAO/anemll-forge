@@ -42,6 +42,14 @@ Drafter acceptance on the ANE (accepted drafts per 16-row cycle): code 2.88, exp
 
 Needle test: 50,193 tokens, f16 cache, needle at 50%: found; prompt reading 81.2 tok/s, decode 4.83 tok/s.
 
+### 3-bit quality vs exact INT4
+
+Next-token distributions on 1024 tokens of docs/QUANTIZATION.md (not in the GPTQ calibration set).
+
+| build | mean KL | p99 KL | top-1 agreement | NLL (INT4 = 2.3124) |
+|---|---|---|---|---|
+| 3-bit, plain rounding | 0.2104 | 0.999 | 81.0% | 2.462 (+6.5%) |
+| 3-bit, GPTQ | 0.0674 | 0.392 | 87.9% | 2.3399 (+1.2%) |
 <!-- auto:end -->
 
 ![decode speed](charts/decode_speed.png)
@@ -71,6 +79,8 @@ Needle test: 50,193 tokens, f16 cache, needle at 50%: found; prompt reading 81.2
 ## How it works
 - `coreai/muse_coreai_build.py`: 13 packages of 4 layers + the head, entries for 8, 16 and 64 rows.
   `QUANT=int4|lut4|vq3|vq2` picks the weight format; `segs` builds the long-context layout.
+- `scripts/muse_gptq.py`: GPTQ (act-order) from Meta's INT4 weights into the 3-bit formats, calibrated on 48 x 512
+  tokens of this repo's docs and code; `QUANT=gptq3` builds packages from its output.
 - `coreai/muse_drafter_build.py`: the drafter, same formats.
 - `scripts/muse_ane_run.py`: host runtime (KV caches, masks, the drafter's selector walk): `gen`, `spec`, `check`,
   `bench`, `evalkl`. `scripts/gpu_attn.py`: the long-context attention kernel.
@@ -96,7 +106,8 @@ context length. Run: `scripts/muse_ane_run.py spec --long --ctx N --kv f16|i8`.
 - Prompt reading is slower than the GPU (105-108 vs 238 tok/s for INT4 exact), and filling very long contexts takes
   hours. A faster multi-row attention kernel is the main remaining long-context speedup; a first matrix-instruction
   version was slower than the plain kernel and was dropped.
-- The 3-bit build is fit to Meta's INT4 weights without calibration; its quality cost is measured above (KL vs INT4).
+- 3-bit speed with the drafter is not measured yet: the Neural Engine compiler service ran out of memory and disk
+  while compiling the GPTQ packages (see STATUS.md). The chunk timings above are the basis for the 3-bit estimate.
 - Each first load compiles for ~3 minutes and adds ~13-15 GB to `~/Library/Caches/coreai-cache` on the internal disk
   (must be a real folder there, not a symlink). Rebuilt packages need their old cache entries deleted.
 - A command-line runner, not a server yet. Greedy sampling only.

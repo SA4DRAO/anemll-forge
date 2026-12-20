@@ -111,23 +111,37 @@ def _assign(u, c, rows=4096):
     return out
 
 
+GPTQ_OUT = Path(os.environ.get("GPTQ_OUT", "/Volumes/MacOS External Drive/muse-models/gptq-vq3"))
+
+
+def gptq_tensors(layer, m):
+    from safetensors.numpy import load_file
+    f = GPTQ_OUT / ("head.safetensors" if layer == "head" else f"layer_{layer:02d}.safetensors")
+    t = load_file(str(f))
+    return t[f"{m}.lut"], t[f"{m}.idx"], t[f"{m}.rs"]
+
+
 class LutLin(nn.Module):
     """Forge-style LUT weights fit to the dequantized INT4 weights, then a per-output-row scale:
     cd=1, n=16: LUT4 per tensor (4 bits / weight); cd=2: vector LUT over pairs of output rows, n=64 (3 bits) or n=16
     (2 bits). A plain palettized 1x1 conv the ANE runs natively."""
 
-    def __init__(self, q: np.ndarray, sc: np.ndarray, off: np.ndarray, split: int = 1, cd: int = 1, n: int = 16):
+    def __init__(self, q: np.ndarray, sc: np.ndarray, off: np.ndarray, split: int = 1, cd: int = 1, n: int = 16, pre=None):
         super().__init__()
         cout, cin = q.shape
         w = ((q.reshape(cout, -1, 256).astype(np.float32) + off[..., None]) * sc[..., None]).reshape(cout, cin)
-        rs = np.sqrt((w * w).mean(1, keepdims=True)).clip(1e-8)
-        u = w / rs
-        vec = u.reshape(cout // cd, cd, cin).transpose(0, 2, 1).reshape(-1, cd)        # (cout/cd * cin, cd)
-        samp = vec[np.random.default_rng(0).choice(len(vec), 400000)]
-        c = _kmeans(samp, n).astype(np.float16)
-        idx = _assign(vec, c).reshape(cout // cd, cin)
+        if pre is not None:          # (lut (n, cd), idx (cout/cd, cin), rs (cout,)) from scripts/muse_gptq.py
+            c, idx, rs = pre[0].astype(np.float16), pre[1], pre[2].astype(np.float32).reshape(-1, 1)
+            n, cd = c.shape
+        else:
+            rs = np.sqrt((w * w).mean(1, keepdims=True)).clip(1e-8)
+            u = w / rs
+            vec = u.reshape(cout // cd, cd, cin).transpose(0, 2, 1).reshape(-1, cd)        # (cout/cd * cin, cd)
+            samp = vec[np.random.default_rng(0).choice(len(vec), 400000)]
+            c = _kmeans(samp, n).astype(np.float16)
+            idx = _assign(vec, c).reshape(cout // cd, cin)
         wq = c[idx].transpose(0, 2, 1).reshape(cout, cin)
-        self.err = float(np.linalg.norm(wq.astype(np.float32) * rs - w) / np.linalg.norm(w))
+        self.err = float(np.linalg.norm(wq.astype(np.float32) * rs - w) / max(np.linalg.norm(w), 1e-12))
         parts = max(1, round(cout / QLIN_ROWS)) if QLIN_ROWS else 1
         edges = (np.linspace(0, cout // cd, parts + 1).astype(int)) * cd
         self.parts = nn.ModuleList()
@@ -171,6 +185,8 @@ class Layer(nn.Module):
         def Q(m, s=1):
             if QUANT == "int4":
                 return QLin(*ck.quant(p + m), split=s)
+            if QUANT == "gptq3":
+                return LutLin(*ck.quant(p + m), pre=gptq_tensors(i, m))
             mlp = m.startswith("mlp.")
             if QUANT in ("vq3", "vq2") and mlp:
                 return LutLin(*ck.quant(p + m), cd=2, n=64 if QUANT == "vq3" else 16)
@@ -336,8 +352,18 @@ class Head(nn.Module):
         q = np.concatenate([q, np.full((pad, q.shape[1]), 8, np.uint8)])            # q - 8 = 0
         sc = np.concatenate([sc, np.zeros((pad, sc.shape[1]), sc.dtype)])
         off = np.concatenate([off, np.zeros((pad, off.shape[1]), off.dtype)])
-        Lin = QLin if QUANT == "int4" else LutLin
-        self.parts = nn.ModuleList(Lin(q[a:a + step], sc[a:a + step], off[a:a + step]) for a in range(0, v, step))
+        if QUANT == "gptq3":       # per-part exports (rows a .. a + step of the unpadded head); padding rows: scale 0
+            parts = []
+            for a in range(0, v, step):
+                lut, idx, rs = gptq_tensors("head", f"lm_head.{a}")
+                padn = step - idx.shape[0]
+                idx = np.concatenate([idx, np.zeros((padn, idx.shape[1]), np.uint8)])
+                rs = np.concatenate([rs, np.zeros(padn, rs.dtype)])
+                parts.append(LutLin(q[a:a + step], sc[a:a + step], off[a:a + step], pre=(lut, idx, rs)))
+            self.parts = nn.ModuleList(parts)
+        else:
+            Lin = QLin if QUANT == "int4" else LutLin
+            self.parts = nn.ModuleList(Lin(q[a:a + step], sc[a:a + step], off[a:a + step]) for a in range(0, v, step))
         self.mult = float(CFG["output_multiplier"]) / float(CFG["final_logit_softcapping"])
         self.cap = float(CFG["final_logit_softcapping"])
 
@@ -397,7 +423,7 @@ def save_program(entries, out: Path) -> float:
     prog = conv.to_coreai()
     patch_palettizer()
     prog = palettize_weights(prog, lut_dtype=None, n_bits=4, granularity=CompressionGranularity.PER_TENSOR,
-                             cluster_dim=2 if QUANT in ('vq3', 'vq2') else 1, weight_num_threshold=1024, enable_fast_kmeans_mode=False)
+                             cluster_dim=2 if QUANT in ('vq3', 'vq2', 'gptq3') else 1, weight_num_threshold=1024, enable_fast_kmeans_mode=False)
     prog.optimize()
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(out, ignore_errors=True)

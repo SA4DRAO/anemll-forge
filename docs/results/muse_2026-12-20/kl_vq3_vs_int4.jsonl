@@ -1,0 +1,1 @@
+{"tokens": 1024, "kl_mean": 0.2104, "kl_p99": 0.999, "top1_agree": 0.8105, "ref_nll": 2.3124, "nll": 2.462, "quant": "vq3 (round-to-nearest fit to INT4)"}

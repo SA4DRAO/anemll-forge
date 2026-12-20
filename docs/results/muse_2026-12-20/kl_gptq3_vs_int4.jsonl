@@ -1,0 +1,1 @@
+{"tokens": 1024, "kl_mean": 0.0674, "kl_p99": 0.392, "top1_agree": 0.8789, "ref_nll": 2.3124, "nll": 2.3399, "quant": "gptq3 (GPTQ act-order, 3-bit MLP vector LUT + LUT4 attention/head)"}

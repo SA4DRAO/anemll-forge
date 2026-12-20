@@ -149,9 +149,13 @@ def tables() -> str:
     nd = [""] + [f"Needle test: {r['prompt_tokens']:,} tokens, {r['kv']} cache, needle at {r['depth']:.0%}: "
                  f"{'found' if r['found'] else 'NOT found'}; prompt reading {r['prefill_tok_s']} tok/s, decode {r['decode_tok_s']} tok/s."
                  for r in n]
-    kl = jl("kl_vq3_vs_int4.jsonl")
-    kq = [""] + [f"3-bit vs exact INT4 on {r['tokens']} tokens of docs/QUANTIZATION.md: mean KL {r['kl_mean']}, "
-                 f"top-1 agreement {r['top1_agree']:.1%}, NLL {r['nll']} vs {r['ref_nll']} (INT4)." for r in kl]
+    kl = [("3-bit, plain rounding", r) for r in jl("kl_vq3_vs_int4.jsonl")] + \
+         [("3-bit, GPTQ", r) for r in jl("kl_gptq3_vs_int4.jsonl")]
+    kq = ["", "### 3-bit quality vs exact INT4", "",
+          f"Next-token distributions on {kl[0][1]['tokens']} tokens of docs/QUANTIZATION.md (not in the GPTQ calibration set)."
+          if kl else "", "", "| build | mean KL | p99 KL | top-1 agreement | NLL (INT4 = %s) |" % (kl[0][1]["ref_nll"] if kl else ""),
+          "|---|---|---|---|---|"] + [f"| {n} | {r['kl_mean']} | {r['kl_p99']} | {r['top1_agree']:.1%} | {r['nll']} "
+          f"(+{r['nll'] / r['ref_nll'] - 1:.1%}) |" for n, r in kl] if kl else []
     return "\n".join(["### Decode speed (tokens/s)", ""] + rows + acc +
                      ["", "### Long context (int8 cache, long-context engine)"] + ctx +
                      ["", "### Neural Engine time per 4-layer chunk by weight format"] + fm + nd + kq)

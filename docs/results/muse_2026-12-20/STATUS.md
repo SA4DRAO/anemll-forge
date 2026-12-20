@@ -78,9 +78,16 @@ Why INT4-exact is slow: decode reads ~14 GB of 4-bit weights per token at ~130 G
 Meta's per-256-block scales need the grp rewrite, 3x slower at 64 rows (37 vs 12 ms per chunk). One chunk:
 INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT + LUT4 attention) 6.3/6.6/13.7, vq2 7.2/7.7/16.6.
 - [x] A. vq3 full build (QUANT=vq3 MUSE_OUT=.../coreai-vq3), RTN fit to the INT4 weights (rel err ~14%).
-- [ ] B. Quality: evalkl INT4 (ref) vs vq3 on docs/QUANTIZATION.md text (KL, top-1 agreement, NLL).
-- [ ] C. Improve quality if needed (activation-weighted fit / GPTQ / keep sensitive layers INT4 or LUT4).
-- [ ] D. Drafter in vq3 + spec benchmark on the 4 chat prompts (target: Forge Qwen 32 code / 17 prose / 58 JSON).
+- [x] B. Quality: evalkl INT4 (ref) vs vq3 RTN, 1024 tokens of docs/QUANTIZATION.md: KL mean 0.210, p99 1.0, top-1 agree 81.1%,
+  NLL 2.462 vs 2.312 (+6.5%). Too lossy -> C.
+- [x] C. GPTQ (scripts/muse_gptq.py, act-order; calibration 48 x 512 tokens of repo docs/code from the INT4 model) ->
+  builder QUANT=gptq3 (~/muse-work/coreai-gptq3, internal disk; SSD is full). KL vs INT4: 0.210 -> 0.067, top-1 81% -> 88%,
+  NLL +6.5% -> +1.2%. Without act-order GPTQ lost to plain rounding on down_proj. KL text is not in the calibration set.
+- BLOCKER (08:40-09:30): ANECompilerService (root) grew to 15 GB RSS while idle and the disk lost ~18 GB during compiles;
+  compiles fail ("No space left" / "Failed to allocate memory for file backing"), then cache entries give nilError.
+  Before retrying: `ps aux | grep ANECompiler` must show it gone or small, and `df -h` > 25 GB free. Then delete the
+  gptq3 chunk cache entries and run spec + gen with MUSE_OUT=~/muse-work/coreai-gptq3. A restart clears it.
+- [ ] D. (drafter built: coreai-vq3/drafter.aimodel 1255 MB) Drafter in vq3 + spec benchmark on the 4 chat prompts (target: Forge Qwen 32 code / 17 prose / 58 JSON).
 - [ ] E. Long-context segs in the chosen quant.
 - [ ] F. Muse Glimmer reviews the work (RESULTS.md + key scripts) on the fast build; save the review.
 - [ ] G. Update RESULTS.md, commit.
