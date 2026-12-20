@@ -112,7 +112,10 @@ INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT 
       WikiText-2 test NLL 1.805 vs v1 1.879. Speed (INT4 drafter): code 30.20 / explain 25.47 / list 42.61 / story 18.35.
       v1 packages deleted from the internal disk (rebuildable from gptq-vq3 on the Linux box).
   [ ] E (below) after the Linux move.
-- [ ] E. Long-context segs in 3-bit GPTQ. USER (11:40): start only after the Linux move finishes, i.e. when
+- MOVE result (15:57): Muse folders are on the Linux box (~/models/muse-archive: gguf, gptq-vq3, coreai-vq3, probe).
+  Bug: zsh read `$L:games` as modifiers, so Cyberpunk was copied into a local folder on the SSD instead (originals kept,
+  duplicate deleted). Script fixed (${L}); Cyberpunk move restarted 16:05 (~8 h).
+- [ ] E. (started 16:07, after the Muse part of the move; Cyberpunk does not affect space) Long-context segs in 3-bit GPTQ. USER (11:40): start only after the Linux move finishes, i.e. when
   ~/muse-work/logs/move_to_linux.log has 'done Cyberpunk' and no move_to_linux.sh / rsync is running. Then:
   1) (done: v2 build already on the SSD at muse-models/coreai-gptq3v2)
   2) QUANT=gptq3 GPTQ_OUT=<SSD>/gptq-v2 MUSE_OUT=<SSD>/coreai-gptq3v2 .venv-convert/bin/python coreai/muse_coreai_build.py segs --rows 8,16,64
