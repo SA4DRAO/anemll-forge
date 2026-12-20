@@ -53,7 +53,9 @@ Memory left at the end of the 1M int8 run (free + inactive pages): INT4 exact 3.
 | vq3 | 770 | 6.28 ms | 6.64 ms | 13.72 ms |
 | vq2 | 570 | 7.16 ms | 7.65 ms | 16.61 ms |
 
-Needle test: 50,193 tokens, f16 cache, needle at 50%: found; prompt reading 81.2 tok/s, decode 4.83 tok/s.
+Needle test (INT4 exact): 50,193 tokens, f16 cache, needle at 50%: found; prompt reading 81.2 tok/s, decode 4.83 tok/s.
+Needle test (3-bit GPTQ v2): 50,193 tokens, f16 cache, needle at 50%: found; prompt reading 139.7 tok/s, decode 7.83 tok/s.
+Needle test (3-bit GPTQ v2): 128,192 tokens, i8 cache, needle at 25%: found; prompt reading 80.5 tok/s, decode 6.86 tok/s.
 
 ### 3-bit quality vs exact INT4
 
@@ -117,8 +119,9 @@ context length. Run: `scripts/muse_ane_run.py spec --long --ctx N --kv f16|i8`.
 - At long context a 16-row verify gets expensive (2.5 s at 1M vs 0.43 s for a single-token step), so the runner
   estimates the cost per token and stops drafting once plain decoding is cheaper (around 100K tokens for prose,
   by that estimate).
-- Prompt reading slows as the context fills (attention work grows with the square of the length). Estimates from the
-  kernel timings: 128K ~45 min, 256K ~2 h, 1M ~24 h with the current kernel. Not measured end to end beyond 50K.
+- Prompt reading slows as the context fills (attention work grows with the square of the length). Measured with the
+  3-bit build: 50K tokens in 6.0 min, 128K tokens in 26.5 min (needle tests below). INT4 estimates from the kernel
+  timings: 128K ~45 min, 256K ~2 h, 1M ~24 h; 1M has not been filled end to end.
 - The short-prompt cost of the long-context layout: 13 extra ANE/GPU hand-offs per step (story prompt with drafter:
   10.48 tok/s vs 11.95 in the 4K layout, INT4 exact).
 

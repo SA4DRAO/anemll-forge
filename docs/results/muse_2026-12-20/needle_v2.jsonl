@@ -1,0 +1,2 @@
+{"prompt_tokens": 50193, "depth": 0.5, "kv": "f16", "prefill_s": 359.2, "prefill_tok_s": 139.7, "decode_tok_s": 7.83, "found": true, "build": "3-bit GPTQ v2"}
+{"prompt_tokens": 128192, "depth": 0.25, "kv": "i8", "prefill_s": 1592.4, "prefill_tok_s": 80.5, "decode_tok_s": 6.86, "found": true, "build": "3-bit GPTQ v2"}

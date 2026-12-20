@@ -41,7 +41,7 @@ def main():
     ap.add_argument("--depth", type=float, default=0.5)
     ap.add_argument("--ctx", type=int, default=65536)
     ap.add_argument("--kv", default="f16")
-    ap.add_argument("--n", type=int, default=24)
+    ap.add_argument("--n", type=int, default=96)   # room for a short reasoning preamble
     a = ap.parse_args()
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(str(R.Ck().d))

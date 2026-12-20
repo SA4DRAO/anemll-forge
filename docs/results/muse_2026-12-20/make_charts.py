@@ -186,8 +186,8 @@ def tables() -> str:
     fm = ["", "| format | MB per chunk | 1-token step | 16-row verify | 64-row chunk |", "|---|---|---|---|---|"]
     for k, ms in f["ms"].items():
         fm.append(f"| {k} | {f['mb'][k]} | {ms['8']:.2f} ms | {ms['16']:.2f} ms | {ms['64']:.2f} ms |")
-    n = jl("needle50k.jsonl")
-    nd = [""] + [f"Needle test: {r['prompt_tokens']:,} tokens, {r['kv']} cache, needle at {r['depth']:.0%}: "
+    n = [dict(r, build="INT4 exact") for r in jl("needle50k.jsonl")] + jl("needle_v2.jsonl")
+    nd = [""] + [f"Needle test ({r['build']}): {r['prompt_tokens']:,} tokens, {r['kv']} cache, needle at {r['depth']:.0%}: "
                  f"{'found' if r['found'] else 'NOT found'}; prompt reading {r['prefill_tok_s']} tok/s, decode {r['decode_tok_s']} tok/s."
                  for r in n]
     kl = [("3-bit, plain rounding", r) for r in jl("kl_vq3_vs_int4.jsonl")] + \
