@@ -115,12 +115,15 @@ INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT 
 - MOVE result (15:57): Muse folders are on the Linux box (~/models/muse-archive: gguf, gptq-vq3, coreai-vq3, probe).
   Bug: zsh read `$L:games` as modifiers, so Cyberpunk was copied into a local folder on the SSD instead (originals kept,
   duplicate deleted). Script fixed (${L}); Cyberpunk move restarted 16:05 (~8 h).
-- [ ] E. (started 16:07, after the Muse part of the move; Cyberpunk does not affect space) Long-context segs in 3-bit GPTQ. USER (11:40): start only after the Linux move finishes, i.e. when
+- [~] E. (started 16:07, after the Muse part of the move; Cyberpunk does not affect space) Long-context segs in 3-bit GPTQ. USER (11:40): start only after the Linux move finishes, i.e. when
   ~/muse-work/logs/move_to_linux.log has 'done Cyberpunk' and no move_to_linux.sh / rsync is running. Then:
   1) (done: v2 build already on the SSD at muse-models/coreai-gptq3v2)
   2) QUANT=gptq3 GPTQ_OUT=<SSD>/gptq-v2 MUSE_OUT=<SSD>/coreai-gptq3v2 .venv-convert/bin/python coreai/muse_coreai_build.py segs --rows 8,16,64
      (reuses the gptq3 head); 3) needle test + context sweep (int8 to 1M; try fp16 at 1M: 3-bit weights ~10 GB);
   4) save data, make_charts.py, push. Watch ANECompilerService memory; if it balloons, ask the user to kill it.
+  DONE so far: segs built (SSD coreai-gptq3v2/seg_00..13); sweep int8 1M: 113 / 180 / 247 / 390 ms per token at
+  1K / 256K / 512K / 1M (INT4: 154 / 223 / 286 / 429). fp16 1M allocates but ~1.1-1.3 s per step (thrashing);
+  fp16 512K = int8 speed. Needle 50K fp16 + 128K int8 running.
 - [x] F. Muse review on the fast build -> MUSE_REVIEW.md. Valid findings fixed: per-cycle wall time vs ANE timings
   (~20 ms host overhead, now in the tables), over-broad provenance claim, GPTQ edge-case guard. Default reasoning effort
   is xhigh; use reasoning_effort='low' in apply_chat_template for short answers in the 4K window.

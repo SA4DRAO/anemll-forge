@@ -1,0 +1,17 @@
+{
+ "source": "scripts/muse_context_sweep.py on the long-context engine (3-bit GPTQ v2 segments), median of 3 steps, 2026-12-20; T8 = one real token, T16 = 16-row verify",
+ "data": {
+  "kv": "i8",
+  "ctx": 1048576,
+  "P1000_T8_ms": 113.2,
+  "P1000_T16_ms": 123.3,
+  "P262144_T8_ms": 179.7,
+  "P262144_T16_ms": 697.8,
+  "P524288_T8_ms": 247.1,
+  "P524288_T16_ms": 1287.7,
+  "P1048376_T8_ms": 390.3,
+  "P1048376_T16_ms": 2459.8,
+  "free+inactive_gb": 4.9,
+  "swapouts": 898.540404736
+ }
+}

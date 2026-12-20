@@ -84,20 +84,28 @@ def chart_decode():
 
 
 def chart_context():
-    c = json.loads((D / "context_decode_i8.json").read_text())["data"]
-    pts = sorted((int(k[1:k.index("_")]), v) for k, v in c.items() if k.endswith("_T8_ms"))
-    xs, ys = [p for p, _ in pts], [1000 / v for _, v in pts]
+    runs = [("Neural Engine INT4 exact", "context_decode_i8.json", C[1]), ("Neural Engine 3-bit GPTQ", "context_decode_v2_i8.json", C[2])]
     fig, ax = plt.subplots(figsize=(7, 4), dpi=150)
-    ax.plot(xs, ys, color=C[0], linewidth=2, marker="o", markersize=7)
-    for x, y in zip(xs, ys):
-        ax.text(x, y + 0.15, f"{y:.1f}", ha="center", va="bottom", fontsize=8, color=INK)
+    top = 0
+    for name, f, col in runs:
+        if not (D / f).exists():
+            continue
+        c = json.loads((D / f).read_text())["data"]
+        pts = sorted((int(k[1:k.index("_")]), v) for k, v in c.items() if k.endswith("_T8_ms"))
+        xs, ys = [p for p, _ in pts], [1000 / v for _, v in pts]
+        top = max(top, max(ys))
+        ax.plot(xs, ys, color=col, linewidth=2, marker="o", markersize=7, label=name)
+        below = col == C[1]   # INT4 labels under the points, 3-bit above (the lines converge at long context)
+        for x, y in zip(xs, ys):
+            ax.text(x, y - 0.25 if below else y + 0.15, f"{y:.1f}", ha="center", va="top" if below else "bottom", fontsize=8, color=INK)
     ax.set_xscale("log", base=2)
     lab = {1000: "1K", 262144: "256K", 524288: "512K", 1048376: "1M"}
     ax.set_xticks(xs, [lab.get(x, str(x)) for x in xs], color=INK)
-    ax.set_ylim(0, max(ys) * 1.2)
+    ax.set_ylim(0, top * 1.2)
     style(ax, "tokens / s (single-token steps)")
+    ax.legend(frameon=False, labelcolor=INK, loc="upper right", fontsize=8.5)
     ax.set_xlabel("context position (tokens already in the cache)", color=INK2)
-    ax.set_title("Decode speed vs context, Neural Engine INT4 + GPU attention, int8 cache", color=INK, loc="left", fontsize=10)
+    ax.set_title("Decode speed vs context (GPU attention, int8 cache)", color=INK, loc="left", fontsize=10)
     fig.tight_layout()
     fig.savefig(OUT / "context_speed.png")
     plt.close(fig)
@@ -155,6 +163,25 @@ def tables() -> str:
            "| ms / token (1-token step) | " + " | ".join(f"{v:.0f}" for _, v, _ in pts) + " |",
            "| tok/s | " + " | ".join(f"{1000 / v:.1f}" for _, v, _ in pts) + " |",
            "| ms per 16-row verify | " + " | ".join(f"{w:.0f}" for _, _, w in pts) + " |"]
+    if (D / "context_decode_v2_i8.json").exists():
+        c2 = json.loads((D / "context_decode_v2_i8.json").read_text())["data"]
+        p2 = sorted((int(k[1:k.index("_")]), v, c2[k.replace("T8", "T16")]) for k, v in c2.items() if k.endswith("_T8_ms"))
+        ctx[1] = "| context position | " + " | ".join(f"{p:,}" for p, _, _ in pts) + " |"
+        ctx[3] = ctx[3].replace("| ms / token", "| INT4 exact: ms / token")
+        ctx[4] = ctx[4].replace("| tok/s", "| INT4 exact: tok/s")
+        ctx[5] = ctx[5].replace("| ms per 16-row", "| INT4 exact: ms per 16-row")
+        ctx += ["| 3-bit GPTQ: ms / token | " + " | ".join(f"{v:.0f}" for _, v, _ in p2) + " |",
+                "| 3-bit GPTQ: tok/s | " + " | ".join(f"{1000 / v:.1f}" for _, v, _ in p2) + " |",
+                "| 3-bit GPTQ: ms per 16-row verify | " + " | ".join(f"{w:.0f}" for _, _, w in p2) + " |",
+                "", "Memory left at the end of the 1M int8 run (free + inactive pages): INT4 exact %.1f GB, 3-bit %.1f GB." %
+                (c["free+inactive_gb"], c2["free+inactive_gb"] if "free+inactive_gb" in c2 else float("nan"))]
+        f1 = D / "context_decode_v2_f16_1m.json"
+        f5 = D / "context_decode_v2_f16_512k.json"
+        if f1.exists() and f5.exists():
+            a, b = json.loads(f1.read_text())["data"], json.loads(f5.read_text())["data"]
+            ctx += ["", f"3-bit with an fp16 cache: at 1M it allocates (14.0 GB) but every step takes over a second "
+                    f"({a['P1000_T8_ms']:.0f} ms at position 1K, {a['P1048376_T8_ms']:.0f} ms at 1M), so it is not usable; "
+                    f"at 512K fp16 matches int8 ({b['P524088_T8_ms']:.0f} ms per token near 512K). Practical fp16 limit: ~512K."]
     f = json.loads((D / "chunk_formats.json").read_text())
     fm = ["", "| format | MB per chunk | 1-token step | 16-row verify | 64-row chunk |", "|---|---|---|---|---|"]
     for k, ms in f["ms"].items():

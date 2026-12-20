@@ -33,9 +33,16 @@ Measured wall time per cycle (decode time / cycles, code prompt) is higher: INT4
 
 | context position | 1,000 | 262,144 | 524,288 | 1,048,376 |
 |---|---|---|---|---|
-| ms / token (1-token step) | 154 | 223 | 286 | 429 |
-| tok/s | 6.5 | 4.5 | 3.5 | 2.3 |
-| ms per 16-row verify | 190 | 755 | 1344 | 2513 |
+| INT4 exact: ms / token (1-token step) | 154 | 223 | 286 | 429 |
+| INT4 exact: tok/s | 6.5 | 4.5 | 3.5 | 2.3 |
+| INT4 exact: ms per 16-row verify | 190 | 755 | 1344 | 2513 |
+| 3-bit GPTQ: ms / token | 113 | 180 | 247 | 390 |
+| 3-bit GPTQ: tok/s | 8.8 | 5.6 | 4.0 | 2.6 |
+| 3-bit GPTQ: ms per 16-row verify | 123 | 698 | 1288 | 2460 |
+
+Memory left at the end of the 1M int8 run (free + inactive pages): INT4 exact 3.4 GB, 3-bit 4.9 GB.
+
+3-bit with an fp16 cache: at 1M it allocates (14.0 GB) but every step takes over a second (1060 ms at position 1K, 1288 ms at 1M), so it is not usable; at 512K fp16 matches int8 (248 ms per token near 512K). Practical fp16 limit: ~512K.
 
 ### Neural Engine time per 4-layer chunk by weight format
 
