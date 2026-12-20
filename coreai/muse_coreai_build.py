@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from muse_ref import Ck, PFX  # noqa: E402
 
 OUT = Path(os.environ.get("MUSE_OUT", "/Volumes/MacOS External Drive/muse-models/coreai"))
+HERETIC_R = np.load(os.environ["HERETIC_R"]) if os.environ.get("HERETIC_R") else None
 HEAD_PARTS = int(os.environ.get("HEAD_PARTS", "8"))
 ATT_BLOCK = int(os.environ.get("ATT_BLOCK", "2048"))
 QLIN_SPLIT = int(os.environ.get("QLIN_SPLIT", "13"))  # output-row parts of the MLP QLins (13: 1536 / 512 rows, fastest)
@@ -196,6 +197,11 @@ class Layer(nn.Module):
         for m in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"):
             w = (1 + ck.raw(p + m + ".weight").astype(np.float32)).astype(np.float16)
             self.register_buffer(m.split("_")[0] + "_" + m.split("_")[1][:4], torch.from_numpy(w).view(1, -1, 1, 1))
+        # HERETIC_R: (52, hidden) refusal directions (scripts/heretic_directions.py). The Heretic model is the base with
+        # W' = (I - r r^T) W on o_proj and down_proj, so projecting r out of those outputs gives it with these weights.
+        self.r = None
+        if HERETIC_R is not None:
+            self.register_buffer("r", torch.from_numpy(HERETIC_R[i].astype(np.float16)).view(1, -1, 1, 1))
         self.nh, self.nkv, self.hd = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
         self.qs, self.eps, self.peps = float(c["qk_scale_factor"]), float(c["rms_norm_eps"]), float(c["post_norm_eps"])
 
@@ -246,10 +252,13 @@ class Layer(nn.Module):
         o = o.reshape(nkv, G, T, hd).permute(2, 0, 1, 3).reshape(T, nh * hd)
         o = o.transpose(0, 1).reshape(1, nh * hd, 1, T)
         o = o * torch.sigmoid(self.g(h))
-        x = x + rms_c(self.o(o), self.post_atte, self.peps)
+        x = x + rms_c(self.unr(self.o(o)), self.post_atte, self.peps)
         h2 = rms_c(x, self.pre_feed, self.eps)
         a = silu(self.gate(h2)) * self.up(h2)
-        return x + rms_c(self.down(a), self.post_feed, self.peps)
+        return x + rms_c(self.unr(self.down(a)), self.post_feed, self.peps)
+
+    def unr(self, y):
+        return y if self.r is None else y - self.r * (y * self.r).sum(1, keepdim=True)
 
     def forward(self, x, cos, sin, mask, kh, vh):
         qg, kt, vt = self.pre(x, cos, sin)
