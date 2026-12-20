@@ -111,7 +111,7 @@ INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT 
       with drafter.aimodel = INT4, drafter-fcint4.aimodel). Docs KL vs INT4 0.0644 (v1 0.0674), top-1 88.9%, NLL +0.9%;
       WikiText-2 test NLL 1.805 vs v1 1.879. Speed (INT4 drafter): code 30.20 / explain 25.47 / list 42.61 / story 18.35.
       v1 packages deleted from the internal disk (rebuildable from gptq-vq3 on the Linux box).
-  [ ] E (below) after the Linux move.
+  [x] E (below): done after the Muse part of the move.
 - MOVE result (15:57): Muse folders are on the Linux box (~/models/muse-archive: gguf, gptq-vq3, coreai-vq3, probe).
   Bug: zsh read `$L:games` as modifiers, so Cyberpunk was copied into a local folder on the SSD instead (originals kept,
   duplicate deleted). Script fixed (${L}); Cyberpunk move restarted 16:05 (~8 h).

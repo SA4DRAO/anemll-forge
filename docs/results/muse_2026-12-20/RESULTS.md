@@ -120,8 +120,10 @@ context length. Run: `scripts/muse_ane_run.py spec --long --ctx N --kv f16|i8`.
   estimates the cost per token and stops drafting once plain decoding is cheaper (around 100K tokens for prose,
   by that estimate).
 - Prompt reading slows as the context fills (attention work grows with the square of the length). Measured with the
-  3-bit build: 50K tokens in 6.0 min, 128K tokens in 26.5 min (needle tests below). INT4 estimates from the kernel
+  3-bit build: 50K tokens in 6.0 min, 128K tokens in 26.5 min (the needle tests in the generated results above). INT4 estimates from the kernel
   timings: 128K ~45 min, 256K ~2 h, 1M ~24 h; 1M has not been filled end to end.
+- Needle tests (`scripts/muse_long_test.py`, a passphrase hidden in this repo's own text) allow 96 answer tokens: Muse
+  reasons briefly before answering, and an earlier 24-token budget cut the 3-bit run off while it quoted the needle.
 - The short-prompt cost of the long-context layout: 13 extra ANE/GPU hand-offs per step (story prompt with drafter:
   10.48 tok/s vs 11.95 in the 4K layout, INT4 exact).
 
