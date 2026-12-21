@@ -61,7 +61,7 @@ def muse(a):
                        tok_per_check_answer=mean([k + 1 for k, p in zip(acc, at) if p >= ans]),
                        target_ms_per_check=r.get("target_ms_per_cycle"), drafter_ms_per_check=r.get("drafter_ms_per_cycle"),
                        text=text[:4000])
-            f.write(json.dumps(row) + "\n")
+            f.write(json.dumps({**row, "round": int(os.environ.get("ROUND", 1))}) + "\n")
             print({k: row[k] for k in ("prompt", "think", "tok_s", "think_tokens", "answer_tokens", "tok_per_check_think", "tok_per_check_answer", "finished")}, flush=True)
 
 
@@ -71,8 +71,18 @@ def qwen(a):
     tk = Tokenizer.from_file(str(Path(a.model) / "tokenizer.json"))
     url = f"http://127.0.0.1:{a.port}/v1/chat/completions"
     log = Path(a.log)
+    prompts = PROMPTS
+    if a.prefill_sizes:  # long document + question, thinking off; unique first line so the prefix cache can't help
+        sys.path.insert(0, str(HERE.parent))
+        from muse_long_test import haystack_text, NEEDLE, QUESTION
+        hay = tk.encode(haystack_text(max(map(int, a.prefill_sizes.split(","))) * 6)).ids
+        prompts = {}
+        for n in map(int, a.prefill_sizes.split(",")):
+            h = hay[:n]
+            prompts[f"prefill{n}"] = (f"Run {n}-{time.time():.0f}.\nHere is a document:\n\n" + tk.decode(h[:n // 2]) + "\n\n"
+                                      + NEEDLE + "\n\n" + tk.decode(h[n // 2:]) + "\n\n" + QUESTION)
     for lv in a.levels.split(","):
-        for name, text in PROMPTS.items():
+        for name, text in prompts.items():
             kw = {"enable_thinking": lv != "off"}
             body = {"model": "qwen", "messages": [{"role": "user", "content": text}], "max_tokens": a.n,
                     "temperature": 0, "stream": True, "stream_options": {"include_usage": True}, "chat_template_kwargs": kw}
@@ -113,13 +123,60 @@ def qwen(a):
                        tok_per_check=round(1 + 7 * acc / 100, 2) if acc is not None and a.drafter == "on" else None,
                        text=atext[:4000], log_line=lines[-1][-300:] if lines else None)
             with open(a.out, "a") as f:
-                f.write(json.dumps(row) + "\n")
+                f.write(json.dumps({**row, "round": int(os.environ.get("ROUND", 1))}) + "\n")
             print({k: row[k] for k in ("prompt", "think", "tok_s", "think_tokens", "answer_tokens", "accept_pct", "finished")}, flush=True)
+
+
+def server(a):
+    """End to end through an OpenAI-compatible server (Forge Qwen or scripts/muse_server.py), timed by the client.
+    A unique first line per request keeps the prefix cache to the shared system part, the same for both servers."""
+    url = f"http://127.0.0.1:{a.port}/v1/chat/completions"
+    for lv in a.levels.split(","):
+        for name, text in PROMPTS.items():
+            body = {"model": a.model_name, "max_tokens": a.n, "temperature": 0, "stream": True,
+                    "stream_options": {"include_usage": True},
+                    "messages": [{"role": "user", "content": f"Request {time.time_ns()}.\n{text}"}]}
+            if lv == "off":
+                body["chat_template_kwargs"] = {"enable_thinking": False}
+            else:
+                body["reasoning_effort"] = lv
+            t0, first, first_ans, last, rc, cc, fin, usage = time.time(), None, None, None, 0, [], None, {}
+            rq = urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json"})
+            with urllib.request.urlopen(rq, timeout=3600) as resp:
+                for l in resp:
+                    if not l.startswith(b"data: ") or b"[DONE]" in l:
+                        continue
+                    d = json.loads(l[6:])
+                    usage = d.get("usage") or usage
+                    for c in d.get("choices") or []:
+                        dl, now = c.get("delta") or {}, time.time() - t0
+                        fin = c.get("finish_reason") or fin
+                        if dl.get("reasoning_content"):
+                            first, last = first or now, now
+                            rc += len(dl["reasoning_content"])
+                        if dl.get("content"):
+                            first, first_ans, last = first or now, first_ans or now, now
+                            cc.append(dl["content"])
+            wall = time.time() - t0
+            ct = usage.get("completion_tokens", 0)
+            atext = "".join(cc)
+            row = dict(model=a.model_name, quant=a.quant, think=lv, drafter=a.drafter, prompt=name, mode="server",
+                       prompt_tokens=usage.get("prompt_tokens"),
+                       cached_tokens=(usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
+                       gen_tokens=ct, ttft_s=round(first, 3) if first else None,
+                       t_first_answer_s=round(first_ans, 3) if first_ans else None, wall_s=round(wall, 3),
+                       stream_tok_s=round((ct - 1) / (last - first), 2) if first and last and last > first else None,
+                       wall_tok_s=round(ct / wall, 2), reasoning_chars=rc, answer_chars=len(atext),
+                       answer_chars_s=round(len(atext) / (last - first_ans), 1) if first_ans and last > first_ans else None,
+                       finished=fin == "stop", text=atext[:4000])
+            with open(a.out, "a") as f:
+                f.write(json.dumps({**row, "round": int(os.environ.get("ROUND", 1))}) + "\n")
+            print({k: row[k] for k in ("prompt", "think", "ttft_s", "t_first_answer_s", "wall_s", "stream_tok_s", "finished")}, flush=True)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["muse", "qwen"])
+    ap.add_argument("cmd", choices=["muse", "qwen", "server"])
     ap.add_argument("--quant", required=True)
     ap.add_argument("--levels", required=True)
     ap.add_argument("--out", required=True)
@@ -129,6 +186,8 @@ if __name__ == "__main__":
     ap.add_argument("--drafter", default="on")
     ap.add_argument("--log")
     ap.add_argument("--port", type=int, default=8771)
+    ap.add_argument("--prefill-sizes", help="qwen: comma list of document sizes in tokens (use --levels off --n 96)")
+    ap.add_argument("--model-name", default="qwen", help="server: model name in rows (qwen / muse)")
     ap.add_argument("--model", default=str(Path.home() / "Models/heretic-forge/model"))
     a = ap.parse_args()
-    {"muse": muse, "qwen": qwen}[a.cmd](a)
+    {"muse": muse, "qwen": qwen, "server": server}[a.cmd](a)
