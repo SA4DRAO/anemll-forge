@@ -25,6 +25,26 @@ from muse_ref import Ck, PFX, rope_cs  # noqa: E402
 
 OUT = Path(os.environ.get("MUSE_OUT", "/Volumes/MacOS External Drive/muse-models/coreai"))
 NEG = -1e4
+CACHE = Path.home() / "Library/Caches/coreai-cache"
+
+
+def load_pkg(B, path, entries):
+    """Open a package and all its entries. A stale cached specialization (nilError, e.g. after the ANE compiler
+    service restarts) is purged and the package recompiled once, as the Forge Qwen server does."""
+    try:
+        m = B.Model(path, compute="ane")
+        return m, {nm: m.function(nm) for nm in entries}
+    except Exception as e:  # noqa: BLE001
+        if "nilError" not in str(e):
+            raise
+        h = (Path(path) / "main.hash").read_bytes().hex()
+        assert len(h) >= 32
+        import shutil
+        for d in CACHE.glob(f"*/python/{h}"):
+            shutil.rmtree(d)
+        print(f"{Path(path).name}: nilError, purged its cached specialization, recompiling", flush=True)
+        m = B.Model(path, compute="ane")
+        return m, {nm: m.function(nm) for nm in entries}
 
 
 class Engine:
@@ -49,15 +69,13 @@ class Engine:
         # (~/Library/Caches/coreai-cache/26B131/python/<main.hash hex>) is deleted
         fns, models = {}, []
         for i in chunks:
-            m = B.Model(OUT / i["file"], compute="ane")
-            for nm in i["entries"]:
-                fns[(id(m), nm)] = m.function(nm)
+            m, fs = load_pkg(B, OUT / i["file"], i["entries"])
+            fns.update({(id(m), nm): f for nm, f in fs.items()})
             models.append(m)
         hm = None
         if head and "head" in self.meta and not max_chunks:
-            hm = B.Model(OUT / self.meta["head"]["file"], compute="ane")
-            for nm in self.meta["head"]["entries"]:
-                fns[(id(hm), nm)] = hm.function(nm)
+            hm, fs = load_pkg(B, OUT / self.meta["head"]["file"], self.meta["head"]["entries"])
+            fns.update({(id(hm), nm): f for nm, f in fs.items()})
         self.models = models + ([hm] if hm else [])
         self.kv = []          # per layer (k_in, v_in, sliding) shared by every T
         self.v = {}           # T -> dict(inp, kvout, taps, y, logits, plan)
@@ -180,13 +198,11 @@ class LongEngine:
         t0 = time.time()
         fns, models = {}, []
         for s in segs:                      # one package at a time, all entries (see Engine)
-            m = B.Model(OUT / s["file"], compute="ane")
-            for nm in s["entries"]:
-                fns[(id(m), nm)] = m.function(nm)
+            m, fs = load_pkg(B, OUT / s["file"], s["entries"])
+            fns.update({(id(m), nm): f for nm, f in fs.items()})
             models.append(m)
-        hm = B.Model(OUT / self.meta["head"]["file"], compute="ane")
-        for nm in self.meta["head"]["entries"]:
-            fns[(id(hm), nm)] = hm.function(nm)
+        hm, fs = load_pkg(B, OUT / self.meta["head"]["file"], self.meta["head"]["entries"])
+        fns.update({(id(hm), nm): f for nm, f in fs.items()})
         self.models, self.fns = models + [hm], fns
         self.kv = []      # sliding layers: (k_in, v_in) shared by every T
         self.v = {}
@@ -377,15 +393,16 @@ class Drafter:
         self.mask_id, self.topk = c["dflash_config"]["mask_token_id"], c["dflash_config"]["selector_top_k"]
         self.pc = dck.raw("candidate_selector.predecessor_codebook").astype(np.float32)
         self.sc = dck.raw("candidate_selector.successor_codebook").astype(np.float32)
-        m = self.model = B.Model(OUT / "drafter.aimodel", compute="ane")
-        f = m.function("draft")
+        m, dfs = load_pkg(B, OUT / "drafter.aimodel", ["draft", "ctx64"])
+        self.model = m
+        f = dfs["draft"]
         ins_d, outs_d = self.meta["entries"]["draft"]["inputs"], self.meta["entries"]["draft"]["outputs"]
         self.din = {n: f.buffer("input", n) for n in ins_d}
         self.dout = {n: f.buffer("output", n) for n in outs_d}
         hf = eng.fns[(id(eng.models[-1]), "r16")]
         self.logits = hf.buffer("output", "logits")
         self.plan = B.Plan([f.bind(self.din, self.dout), hf.bind({"x": self.dout["hidden"]}, {"logits": self.logits})])
-        g = m.function("ctx64")
+        g = dfs["ctx64"]
         self.cin = {n: g.buffer("input", n) for n in ("feat", "ctx_cos", "ctx_sin")}
         self.cout = {n: g.buffer("output", n) for n in self.meta["entries"]["ctx64"]["outputs"]}
         self.cplan = B.Plan([g.bind(self.cin, self.cout)])
