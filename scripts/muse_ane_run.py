@@ -489,7 +489,7 @@ def spec(a):
         jobs = json.loads(Path(a.prompts).read_text())
     else:
         jobs = {"prompt": json.loads(a.ids) if a.ids else tok.encode(a.prompt).ids}
-    eng = LongEngine(ctx=a.ctx, kv=a.kv, Ts=(8, 16, 64)) if a.long else Engine(Ts=[16, 64])
+    eng = LongEngine(ctx=a.ctx, kv=a.kv, Ts=(8, 16, 64)) if a.long else Engine(Ts=[8, 64] if a.plain else [16, 64])
     dr = Drafter(eng)
     print(f"loaded in {eng.load_s:.1f}s", flush=True)
     for name, ids in jobs.items():
@@ -497,9 +497,11 @@ def spec(a):
         dr.reset()
         r = spec_one(eng, dr, ids, a.n, a.plain)
         r["name"] = name
-        text = tok.decode(r.pop("ids"))
+        ids_out = r.pop("ids")
+        text = tok.decode(ids_out)
         print(text[:300].replace("\n", " | "))
-        print(json.dumps(r), flush=True)
+        print(json.dumps({k: v for k, v in r.items() if k not in ("acc", "acc_at", "ts")}), flush=True)
+        r["ids"] = ids_out
         if a.out:
             with open(a.out, "a") as f:
                 f.write(json.dumps({"name": name, "text": text, **r}) + "\n")
@@ -513,12 +515,13 @@ def spec_one(eng, dr, ids, n_new, plain=False):
         dr.add_context(tp, np.arange(i, i + len(ids[i:i + 64])))
     t_pf = time.time() - t0
     b = int(lg[-1].argmax())
-    out, acc = [], []
+    out, acc, at, ts = [], [], [], []   # at: output index where each check starts; ts: arrival time of each token
     plain_now, n_plain = plain, 0
     t1 = time.time()
     eng.t_run = dr.t_run = 0.0
     while len(out) < n_new:
         out.append(b)
+        ts.append(time.time() - t1)
         if b in (200001, 200008):
             break
         P = eng.pos
@@ -545,9 +548,11 @@ def spec_one(eng, dr, ids, n_new, plain=False):
         eng.commit(eng.v[16], k + 1)
         dr.add_context(tp[:k + 1], np.arange(P, P + k + 1))
         acc.append(k)
+        at.append(len(out) - 1)
         stop = False
         for t in d[:k]:
             out.append(t)
+            ts.append(time.time() - t1)
             if t in (200001, 200008):
                 stop = True
                 break
@@ -560,7 +565,8 @@ def spec_one(eng, dr, ids, n_new, plain=False):
                       "plain_steps": n_plain,
                       "mean_accepted": round(float(np.mean(acc)), 2) if acc else 0, "tokens_per_cycle": round(len(out) / max(len(acc), 1), 2),
                       "target_ms_per_cycle": round(eng.t_run / max(len(acc), 1) * 1e3, 1),
-                      "drafter_ms_per_cycle": round(dr.t_run / max(len(acc), 1) * 1e3, 1), "ids": out})
+                      "drafter_ms_per_cycle": round(dr.t_run / max(len(acc), 1) * 1e3, 1), "ids": out,
+                      "acc": acc, "acc_at": at, "ts": [round(t, 3) for t in ts]})
 
 
 def evalkl(a):
