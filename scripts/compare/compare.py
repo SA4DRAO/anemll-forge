@@ -136,9 +136,8 @@ def server(a):
             body = {"model": a.model_name, "max_tokens": a.n, "temperature": 0, "stream": True,
                     "stream_options": {"include_usage": True},
                     "messages": [{"role": "user", "content": f"Request {time.time_ns()}.\n{text}"}]}
-            if lv == "off":
-                body["chat_template_kwargs"] = {"enable_thinking": False}
-            else:
+            body["chat_template_kwargs"] = {"enable_thinking": lv != "off"}   # Forge's server thinks only when asked
+            if lv != "off":
                 body["reasoning_effort"] = lv
             t0, first, first_ans, last, rc, cc, fin, usage = time.time(), None, None, None, 0, [], None, {}
             rq = urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json"})
