@@ -131,11 +131,21 @@ INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT 
 - [x] G. RESULTS.md, charts, STATUS.md updated and pushed (feat/muse-ane).
 
 ## Night 3 (2026-12-20 evening)
-- [ ] INT4 re-measure with the host fix. First try (20:40) discarded: target 421 ms per cycle vs ~180 before, while the
+- [x] INT4 re-measure with the host fix. First try (20:40) discarded: target 421 ms per cycle vs ~180 before, while the
       Cyberpunk rsync (4.5 GB RSS, reading the same SSD) ran and ~1.6 GB was swapped out. Rerun after the move ends.
       Log kept: ~/muse-work/logs/spec_int4_fix_contended.log.
+      DONE 2026-12-22 in the Muse vs Qwen comparison (../compare_2026-12-22): target 154.5 ms per check;
+      thinking low, 3 rounds: 26.2 tok/s with the drafter, 8.0 without (geomean of 7 prompts).
 - [x] Heretic (joshuaswarren/Muse-Glimmer-1.5-30B-Heretic): r per layer recovered on the Linux box
       (scripts/heretic_directions.py; layer 0: eigen gap 968x, r left in down 0.8%, in o_proj 1.1%), then 3-bit chunks
       with HERETIC_R (projection on o_proj / down_proj outputs), KL vs INT4, a mild refusal check, speed.
       DONE 21:51: KL vs INT4 0.0774 / top-1 88.0%; spec 28.1 / 22.1 / 35.4 / 17.9; 4 mild requests answered. Packages:
       SSD muse-models/coreai-gptq3v2-heretic (chunks; head + drafter are links to coreai-gptq3v2).
+
+## Night 4 (2026-12-21/22): Muse vs Qwen comparison
+- [x] Same 7 prompts, thinking levels, drafter on/off, 5 builds, 3 rounds each; Muse server (scripts/muse_server.py);
+      prefill sweep 1K-64K; client-timed server comparison. Results: ../compare_2026-12-22/RESULTS.md.
+- Incident: at 01:42 the internal disk filled while compiling the long-context packages; the ANE compiler service
+  crashed and restarted, after which every cached build failed to load (nilError) until recompiled. The Muse loader
+  now purges and recompiles such a package once (load_pkg), as the Qwen server already did. The compiler service also
+  holds ~1.3 GB of disk per package it compiles until it restarts.

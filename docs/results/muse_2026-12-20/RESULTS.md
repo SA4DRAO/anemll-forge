@@ -1,5 +1,7 @@
 # Muse Glimmer 1.5 30B on the M6 Mac mini (32 GB): GPU baseline vs Apple Neural Engine
 
+See also: [Muse vs Forge Qwen 3.8 27B, three rounds, thinking levels, drafter on/off, servers](../compare_2026-12-22/RESULTS.md) (2026-12-22).
+
 Model: Meta's official INT4 release (4-bit weights, one fp16 scale + offset per 256 weights) and Meta's INT4
 DFlash-2 drafter. Two Neural Engine (ANE) builds:
 - **INT4 exact**: Meta's INT4 weights stored and computed exactly (no requantization).

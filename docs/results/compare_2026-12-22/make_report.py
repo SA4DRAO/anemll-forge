@@ -130,7 +130,7 @@ def charts_and_tables(R):
         fig, axs = plt.subplots(1, 3, figsize=(15, 3.8))
         for ax, lv in zip(axs, LEVELS):
             bars(ax, PROMPTS, [(NAME[m], [(mm(m, lv, d, p) or {}).get("tok_s") for p in PROMPTS], C[i])
-                               for i, m in enumerate(MAIN)], legend=False)
+                               for i, m in enumerate(MAIN)], fmt="{:.1f}" if d == "off" else "{:.0f}", legend=False)
             ax.set_title(f"thinking {lv}", color=INK, fontsize=10, loc="left")
             style(ax, "tokens/s (decode)" if ax is axs[0] else "")
         same_y(axs)
@@ -143,7 +143,7 @@ def charts_and_tables(R):
     fig, axs = plt.subplots(1, 2, figsize=(13, 3.8))
     bars(axs[0], PROMPTS, [(NAME[m], [(mm(m, "medium", "on", p) or {}).get("chars_s") for p in PROMPTS], C[i])
                            for i, m in enumerate(MAIN)])
-    style(axs[0], "answer characters/s")
+    style(axs[0], "answer characters per second\n(of all generation, thinking included)")
     bars(axs[1], PROMPTS, [(NAME[m], [(mm(m, "medium", "on", p) or {}).get("decode_s") for p in PROMPTS], C[i])
                            for i, m in enumerate(MAIN)], fmt="{:.0f}", legend=False)
     style(axs[1], "seconds to full reply (decode)")
@@ -226,6 +226,9 @@ def prefill():
             if r.get("prefill_s"):
                 pts[("qwen", n // 1000)].append((r["prompt_tokens"], r["prompt_tokens"] / r["prefill_s"], r["tok_s"]))
     md = ["### Prefill (prompt reading) and decode after it", "",
+          "Decode here is the 96-token answer after the document: Muse on its long-context engine without the drafter "
+          "(fp16 cache), Qwen on its 128K server with the drafter. Every run found the hidden fact "
+          f"({sum(bool(r.get('found')) for r in rows)} of {len(rows)}).", "",
           "| model | prompt tokens | prefill tok/s | decode tok/s | rounds |", "|---|---|---|---|---|"]
     fig, ax = plt.subplots(figsize=(8, 3.8))
     for i, m in enumerate(MAIN):
