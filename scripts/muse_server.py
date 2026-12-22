@@ -58,7 +58,8 @@ class Muse:
         from transformers import AutoTokenizer
         self.a = a
         self.tok = AutoTokenizer.from_pretrained(str(R.Ck().d))
-        short = a.ctx <= json.loads((R.OUT / "muse_build.json").read_text())["ctx"]
+        bm = json.loads((R.OUT / "muse_build.json").read_text())
+        short = a.ctx <= max([bm["ctx"], *bm.get("ctxs", [])])   # all on the ANE (sizes from muse_coreai_build --ctxs)
         draft = a.draft == "on"
         if short:
             self.eng = R.Engine(Ts=[16, 64] if draft else [8, 64])

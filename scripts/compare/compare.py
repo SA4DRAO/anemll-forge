@@ -84,7 +84,7 @@ def qwen(a):
     for lv in a.levels.split(","):
         for name, text in prompts.items():
             kw = {"enable_thinking": lv != "off"}
-            body = {"model": "qwen", "messages": [{"role": "user", "content": text}], "max_tokens": a.n,
+            body = {"model": a.model_name, "messages": [{"role": "user", "content": text}], "max_tokens": a.n,
                     "temperature": 0, "stream": True, "stream_options": {"include_usage": True}, "chat_template_kwargs": kw}
             if lv != "off":
                 body["reasoning_effort"] = lv
@@ -114,7 +114,7 @@ def qwen(a):
             tt = len(tk.encode("".join(think)).ids) if think else 0
             atext = "".join(ans)
             acc = int(m[5]) if m and m[5] else None
-            row = dict(model="qwen", quant=a.quant, think=lv, drafter=a.drafter, prompt=name,
+            row = dict(model=a.model_name, quant=a.quant, think=lv, drafter=a.drafter, prompt=name,
                        prompt_tokens=usage["prompt_tokens"], prefill_s=float(m[1]) if m else None, gen_tokens=gen,
                        think_tokens=tt, answer_tokens=max(gen - tt, 0), decode_s=dec, tok_s=float(m[4]) if m else None,
                        t_answer_s=round(t_ans - t_first, 2) if t_ans and t_first else None,
@@ -186,7 +186,7 @@ if __name__ == "__main__":
     ap.add_argument("--log")
     ap.add_argument("--port", type=int, default=8771)
     ap.add_argument("--prefill-sizes", help="qwen: comma list of document sizes in tokens (use --levels off --n 96)")
-    ap.add_argument("--model-name", default="qwen", help="server: model name in rows (qwen / muse)")
+    ap.add_argument("--model-name", default="qwen", help="qwen / server modes: model name in rows (qwen / muse)")
     ap.add_argument("--model", default=str(Path.home() / "Models/heretic-forge/model"))
     a = ap.parse_args()
     {"muse": muse, "qwen": qwen, "server": server}[a.cmd](a)

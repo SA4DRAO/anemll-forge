@@ -57,7 +57,7 @@ class Engine:
         self.ck = Ck()
         c = self.c = self.ck.cfg
         self.Ts = list(Ts or [T])
-        self.T, self.ctx, self.W = self.Ts[0], self.meta["ctx"], c["sliding_window"]
+        self.T, self.W = self.Ts[0], c["sliding_window"]
         self.nkv, self.hd, self.hid = c["num_key_value_heads"], c["head_dim"], c["hidden_size"]
         chunks = sorted(self.meta["chunks"].values(), key=lambda i: i["layers"][0])
         if max_chunks:
@@ -77,36 +77,53 @@ class Engine:
             hm, fs = load_pkg(B, OUT / self.meta["head"]["file"], self.meta["head"]["entries"])
             fns.update({(id(hm), nm): f for nm, f in fs.items()})
         self.models = models + ([hm] if hm else [])
-        self.kv = []          # per layer (k_in, v_in, sliding) shared by every T
-        self.v = {}           # T -> dict(inp, kvout, taps, y, logits, plan)
-        for T in self.Ts:
-            shared, prev_y, binds, kvout, taps = None, None, [], [], []
-            for ci, (info, m) in enumerate(zip(chunks, models)):
-                f = fns[(id(m), f"t{T}")]
-                if shared is None:
-                    shared = {n: f.buffer("input", n) for n in ("x", "cos", "sin", "mask_s", "mask_f")}
-                ins = dict(shared)
-                if prev_y is not None:
-                    ins["x"] = prev_y
-                outs = {"y": f.buffer("output", "y")}
-                for j, sl in enumerate(info["sliding"]):
-                    li = sum(len(c_["sliding"]) for c_ in chunks[:ci]) + j
-                    if len(self.kv) <= li:
-                        self.kv.append((f.buffer("input", f"k{j}"), f.buffer("input", f"v{j}"), sl))
-                    ins[f"k{j}"], ins[f"v{j}"] = self.kv[li][0], self.kv[li][1]
-                    outs[f"kn{j}"], outs[f"vn{j}"] = f.buffer("output", f"kn{j}"), f.buffer("output", f"vn{j}")
-                    kvout.append((outs[f"kn{j}"], outs[f"vn{j}"]))
-                for j in info.get("taps", []):
-                    outs[f"tap{j}"] = f.buffer("output", f"tap{j}")
-                    taps.append(outs[f"tap{j}"])
-                binds.append(f.bind(ins, outs))
-                prev_y = outs["y"]
-            logits = None
-            if hm is not None:
-                f = fns[(id(hm), f"t{T}")]
-                logits = f.buffer("output", "logits")
-                binds.append(f.bind({"x": prev_y}, {"logits": logits}))
-            self.v[T] = dict(inp=shared, kvout=kvout, taps=taps, y=prev_y, logits=logits, plan=B.Plan(binds))
+        # context sizes: entries t<T> at meta ctx, t<T>_c<C> for each extra C (muse_coreai_build.py --ctxs). The sliding
+        # rings are shared by every entry; each C has its own full-attention caches, and step() moves to the smallest C
+        # that holds the sequence (use_ctx copies the committed rows over).
+        self.ctxs = [self.meta["ctx"], *self.meta.get("ctxs", [])]
+        ring = {}             # sliding layer index -> (k_in, v_in)
+        self.kvc, self.vc = {}, {}
+        for C in self.ctxs:
+            kvl, VC = [], {}
+            for T in self.Ts:
+                nm = f"t{T}" if C == self.ctxs[0] else f"t{T}_c{C}"
+                shared, prev_y, binds, kvout, taps = None, None, [], [], []
+                for ci, (info, m) in enumerate(zip(chunks, models)):
+                    f = fns[(id(m), nm)]
+                    if shared is None:
+                        shared = {n: f.buffer("input", n) for n in ("x", "cos", "sin", "mask_s", "mask_f")}
+                    ins = dict(shared)
+                    if prev_y is not None:
+                        ins["x"] = prev_y
+                    outs = {"y": f.buffer("output", "y")}
+                    for j, sl in enumerate(info["sliding"]):
+                        li = sum(len(c_["sliding"]) for c_ in chunks[:ci]) + j
+                        if len(kvl) <= li:
+                            if sl:
+                                if li not in ring:
+                                    ring[li] = (f.buffer("input", f"k{j}"), f.buffer("input", f"v{j}"))
+                                kvl.append((*ring[li], True))
+                            else:
+                                kvl.append((f.buffer("input", f"k{j}"), f.buffer("input", f"v{j}"), False))
+                        ins[f"k{j}"], ins[f"v{j}"] = kvl[li][0], kvl[li][1]
+                        outs[f"kn{j}"], outs[f"vn{j}"] = f.buffer("output", f"kn{j}"), f.buffer("output", f"vn{j}")
+                        kvout.append((outs[f"kn{j}"], outs[f"vn{j}"]))
+                    for j in info.get("taps", []):
+                        outs[f"tap{j}"] = f.buffer("output", f"tap{j}")
+                        taps.append(outs[f"tap{j}"])
+                    binds.append(f.bind(ins, outs))
+                    prev_y = outs["y"]
+                logits = None
+                if hm is not None:
+                    f = fns[(id(hm), f"t{T}")]
+                    logits = f.buffer("output", "logits")
+                    binds.append(f.bind({"x": prev_y}, {"logits": logits}))
+                VC[T] = dict(inp=shared, kvout=kvout, taps=taps, y=prev_y, logits=logits, plan=B.Plan(binds), C=C)
+            self.kvc[C], self.vc[C] = kvl, VC
+        self.cur = self.ctxs[0]
+        self.kv, self.v = self.kvc[self.cur], self.vc[self.cur]   # the current context size's caches / bindings
+        self.ctx = max(self.ctxs)
+        self.min_ctx = 0      # tests: force a larger context entry than needed
         self.fns = fns
         self.inp, self.y, self.logits, self.plan = (self.v[self.T][k] for k in ("inp", "y", "logits", "plan"))
         eq, es, eo = self.ck.quant(PFX + "embed_tokens")      # kept in RAM: one row dequantized per token
@@ -116,11 +133,24 @@ class Engine:
         self.reset()
 
     def reset(self):
-        for k, v, _ in self.kv:
+        self.use_ctx(self.ctxs[0], keep=0)
+        for k, v, _ in self.kv:   # larger sizes need no zeroing: rows >= pos are masked and rows < pos are copied in
             k.np[...] = 0
             v.np[...] = 0
         self.pos = 0
         self.slot_pos = np.full(self.W, -10 ** 9)   # position held by each sliding ring slot
+
+    def use_ctx(self, C, keep=None):
+        """Switch to context size C, copying the first `keep` (default pos) committed full-attention rows over."""
+        if C == self.cur:
+            return
+        keep = self.pos if keep is None else keep
+        for (k0, v0, sl), (k1, v1, _) in zip(self.kvc[self.cur], self.kvc[C]):
+            if not sl and keep:
+                k1.np[:, :keep] = k0.np[:, :keep]
+                v1.np[:, :keep] = v0.np[:, :keep]
+        self.cur = C
+        self.kv, self.v = self.kvc[C], self.vc[C]
 
     def embed_raw(self, toks):
         eq, es, eo = self.emb
@@ -132,10 +162,12 @@ class Engine:
         """Run len(toks) <= T tokens at positions pos.. ; commit the first `commit` rows' K / V (default all) and
         advance pos by that; return logits (n, vocab) (and taps (n, 5 * hid) if want_taps)."""
         T = T or min(t for t in self.Ts if t >= len(toks))
-        V = self.v[T]
         n, P = len(toks), self.pos
+        assert 0 < n <= T and P + n <= self.ctx, (P, n, self.ctx)
+        self.use_ctx(min(C for C in self.ctxs if P + n <= C and C >= self.min_ctx))
+        V = self.v[T]
+        C = V["C"]
         commit = n if commit is None else commit
-        assert 0 < n <= T and P + n <= self.ctx
         e = self.embed_raw(toks)
         e = e / np.sqrt((e * e).mean(-1, keepdims=True) + self.c["rms_norm_eps"])
         x = np.zeros((self.hid, T), np.float32)
@@ -145,7 +177,7 @@ class Engine:
         cs, sn = rope_cs(pos, self.hd, self.c["rope_parameters"]["rope_theta"])
         V["inp"]["cos"].np[...] = cs.numpy()
         V["inp"]["sin"].np[...] = sn.numpy()
-        mf = np.full((T, self.ctx), NEG, np.float32)
+        mf = np.full((T, C), NEG, np.float32)
         mf[:, :P] = 0
         V["inp"]["mask_f"].np[...] = mf
         sp = self.slot_pos[None, :]

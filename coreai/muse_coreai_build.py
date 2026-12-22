@@ -40,6 +40,10 @@ OUT = Path(os.environ.get("MUSE_OUT", "/Volumes/MacOS External Drive/muse-models
 HERETIC_R = np.load(os.environ["HERETIC_R"]) if os.environ.get("HERETIC_R") else None
 HEAD_PARTS = int(os.environ.get("HEAD_PARTS", "8"))
 ATT_BLOCK = int(os.environ.get("ATT_BLOCK", "2048"))
+# ATT_BLOCK_LONG / ATT_LONG_FROM: history slice width of entries with ctx > ATT_LONG_FROM (fewer, wider slices keep the
+# graph of 64K-128K entries small; Forge does the same)
+ATT_BLOCK_LONG = int(os.environ.get("ATT_BLOCK_LONG", str(ATT_BLOCK)))
+ATT_LONG_FROM = int(os.environ.get("ATT_LONG_FROM", "32768"))
 QLIN_SPLIT = int(os.environ.get("QLIN_SPLIT", "13"))  # output-row parts of the MLP QLins (13: 1536 / 512 rows, fastest)
 QLIN_ROWS = int(os.environ.get("QLIN_ROWS", "512"))     # if set: every QLin split into parts of about this many rows
 KNOWN: dict[str, tuple[np.ndarray, np.ndarray]] = {}   # sha1(fp16 weight) -> (lut (16, 1), idx)
@@ -211,7 +215,8 @@ class Layer(nn.Module):
         causal = (1 - torch.tril(torch.ones(T, T, dtype=torch.float16))) * -1e4
         s_b = (qg @ kt.transpose(1, 2)) * scale + causal.repeat(G, 1)
         L = kh.shape[1]
-        spans = [(a, min(a + ATT_BLOCK, L)) for a in range(0, L, ATT_BLOCK)]
+        blk = ATT_BLOCK_LONG if L > ATT_LONG_FROM else ATT_BLOCK
+        spans = [(a, min(a + blk, L)) for a in range(0, L, blk)]
         s_h = [(qg @ kh[:, a:b].transpose(1, 2)) * scale + mask[:, a:b].repeat(G, 1) for a, b in spans]
         m = s_b.amax(-1, keepdim=True)
         for s in s_h:
@@ -442,14 +447,16 @@ def save_program(entries, out: Path) -> float:
     return mb
 
 
-def build_chunk(ck, layers, ctx, rows, name=None):
+def build_chunk(ck, layers, ctx, rows, name=None, ctxs=()):
+    """Entries t<T> at the base ctx, plus t<T>_c<C> for every extra context size C (same weights, one package)."""
     t0 = time.time()
     KNOWN.clear()
     mods = nn.ModuleList(Layer(ck, i) for i in layers).eval().to(torch.float16)
     entries = []
-    for T in rows:
-        e = Entry(mods, T, ctx)
-        entries.append((f"t{T}", e, e.input_names(), e.output_names()))
+    for C in [ctx, *ctxs]:
+        for T in rows:
+            e = Entry(mods, T, C)
+            entries.append((f"t{T}" if C == ctx else f"t{T}_c{C}", e, e.input_names(), e.output_names()))
     errs = [m.err for m in mods.modules() if isinstance(m, LutLin)]
     if errs:
         print(f"   fit rel err vs INT4: mean {np.mean(errs):.4f} max {np.max(errs):.4f}", flush=True)
@@ -503,10 +510,12 @@ def main():
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--rows", default="8")
     ap.add_argument("--name", default=None)
+    ap.add_argument("--ctxs", default="", help="extra context sizes, e.g. 16384,32768,65536,131072")
     a = ap.parse_args()
     ck = Ck()
     CFG.update(ck.cfg)
     rows = [int(r) for r in a.rows.split(",")]
+    ctxs = [int(c) for c in a.ctxs.split(",") if c]
     if a.cmd == "segs":   # long-context layout: OUT/segs.json, packages seg_00..seg_13 + head
         sp = OUT / "segs.json"
         meta = json.loads(sp.read_text()) if sp.exists() else {}
@@ -526,9 +535,10 @@ def main():
             sp.write_text(json.dumps(meta, indent=1))
         return
     meta_p = OUT / "muse_build.json"
-    meta = json.loads(meta_p.read_text()) if meta_p.exists() else {"chunks": {}, "ctx": a.ctx, "rows": rows}
-    if meta.get("ctx") != a.ctx or meta.get("rows") != rows:
-        meta = {"chunks": {}, "ctx": a.ctx, "rows": rows}
+    fresh = {"chunks": {}, "ctx": a.ctx, "rows": rows, "ctxs": ctxs}
+    meta = json.loads(meta_p.read_text()) if meta_p.exists() else fresh
+    if meta.get("ctx") != a.ctx or meta.get("rows") != rows or meta.get("ctxs", []) != ctxs:
+        meta = {**fresh, **({"head": meta["head"]} if "head" in meta else {})}
     plans = []
     if a.cmd == "chunk":
         lo, hi = (int(v) for v in a.layers.split("-"))
@@ -537,7 +547,7 @@ def main():
         plans = [list(range(i, i + 4)) for i in range(0, CFG["num_hidden_layers"], 4)]
     with torch.no_grad():
         for layers in plans:
-            info = build_chunk(ck, layers, a.ctx, rows, a.name)
+            info = build_chunk(ck, layers, a.ctx, rows, a.name, ctxs)
             meta["chunks"][info["file"]] = info
             meta_p.parent.mkdir(parents=True, exist_ok=True)
             meta_p.write_text(json.dumps(meta, indent=1))

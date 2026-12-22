@@ -40,7 +40,7 @@ def main():
     ap.add_argument("--tokens", type=int, default=50000)
     ap.add_argument("--depth", type=float, default=0.5)
     ap.add_argument("--ctx", type=int, default=65536)
-    ap.add_argument("--kv", default="f16")
+    ap.add_argument("--kv", default="f16")   # f16 | i8 (GPU attention) | ane
     ap.add_argument("--n", type=int, default=96)   # room for a short reasoning preamble
     a = ap.parse_args()
     from transformers import AutoTokenizer
@@ -52,8 +52,13 @@ def main():
     s = tok.apply_chat_template(msg, add_generation_prompt=True, reasoning_effort="low", tokenize=False)
     ids = tok(s, add_special_tokens=False)["input_ids"]
     print(f"prompt {len(ids)} tokens, needle at {a.depth:.0%}", flush=True)
-    eng = R.LongEngine(ctx=max(a.ctx, len(ids) + 512), Ts=(8, 64), kv=a.kv)
-    print(f"loaded in {eng.load_s:.1f}s, cache {eng.cache.gb():.1f} GB", flush=True)
+    if a.kv == "ane":   # everything on the ANE: the context-size entries of the chunk packages
+        eng = R.Engine(Ts=[8, 64])
+        assert len(ids) + a.n <= eng.ctx, (len(ids), eng.ctx)
+        print(f"loaded in {eng.load_s:.1f}s, ANE ctx sizes {eng.ctxs}", flush=True)
+    else:
+        eng = R.LongEngine(ctx=max(a.ctx, len(ids) + 512), Ts=(8, 64), kv=a.kv)
+        print(f"loaded in {eng.load_s:.1f}s, cache {eng.cache.gb():.1f} GB", flush=True)
     t0 = time.time()
     lg = None
     for i in range(0, len(ids), 64):
