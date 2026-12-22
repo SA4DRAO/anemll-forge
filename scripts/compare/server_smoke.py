@@ -42,26 +42,26 @@ def check(name, cond, info=""):
 
 
 msgs = [{"role": "user", "content": P["code"]}]
-r1, t = call({"messages": msgs, "reasoning_effort": "low", "max_tokens": 3072})
+r1, t = call({"messages": msgs, "reasoning_effort": "low", "temperature": 0, "max_tokens": 3072})
 a1 = r1["choices"][0]["message"]["content"]
 print("timings", json.dumps(r1["timings"]), f"wall {t:.1f}s")
 ref = [json.loads(l) for l in open(Path.home() / "muse-work/compare/runs.jsonl")]
-ref = next((x["text"] for x in ref if x["model"] == "muse" and x["prompt"] == "code" and x["think"] == "low"
-            and x["drafter"] == "on"), None)
-check("1 answer equals engine run", ref is not None and a1.strip() == ref.strip()[:4000].strip(),
-      f"len {len(a1)} vs {len(ref or '')}")
+# the engine's own repeated runs differ now and then (Neural Engine numerics), so match any of them
+ref = {x["text"].strip()[:4000].strip() for x in ref if x["model"] == "muse" and x["prompt"] == "code"
+       and x["think"] == "low" and x["drafter"] == "on"}
+check("1 answer equals an engine run", a1.strip() in ref, f"len {len(a1)} vs {sorted(len(x) for x in ref)}")
 check("1 has reasoning", r1["choices"][0]["message"].get("reasoning_content"))
-r2, t = call({"messages": msgs, "reasoning_effort": "low", "max_tokens": 3072, "stream": True,
+r2, t = call({"messages": msgs, "reasoning_effort": "low", "temperature": 0, "max_tokens": 3072, "stream": True,
               "stream_options": {"include_usage": True}})
 u = r2["usage"]
 check("2 stream same answer", r2["content"] == a1)
 check("2 prompt cached", u["prompt_tokens_details"]["cached_tokens"] == u["prompt_tokens"] - 1, json.dumps(u))
 msgs2 = msgs + [{"role": "assistant", "content": a1}, {"role": "user", "content": "Now make it work for k lists. Code only."}]
-r3, t = call({"messages": msgs2, "reasoning_effort": "low", "max_tokens": 1024})
+r3, t = call({"messages": msgs2, "reasoning_effort": "low", "temperature": 0, "max_tokens": 1024})
 u = r3["usage"]
 check("3 follow-up answers", len(r3["choices"][0]["message"]["content"]) > 50, json.dumps(r3["timings"]))
 check("3 follow-up prefix cached", u["prompt_tokens_details"]["cached_tokens"] > 100)
-r4, t = call({"messages": [{"role": "user", "content": P["math"]}], "reasoning_effort": "high", "thinking_budget": 16,
+r4, t = call({"messages": [{"role": "user", "content": P["math"]}], "reasoning_effort": "high", "temperature": 0, "thinking_budget": 16,
               "max_tokens": 1024})
 m = r4["choices"][0]["message"]
 check("4 budget closes thinking", r4["timings"]["forced"] and len(m["content"]) > 20,

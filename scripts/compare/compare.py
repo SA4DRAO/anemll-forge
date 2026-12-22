@@ -80,7 +80,7 @@ def qwen(a):
         for n in map(int, a.prefill_sizes.split(",")):
             h = hay[:n]
             prompts[f"prefill{n}"] = (f"Run {n}-{time.time():.0f}.\nHere is a document:\n\n" + tk.decode(h[:n // 2]) + "\n\n"
-                                      + NEEDLE + "\n\n" + tk.decode(h[n // 2:]) + "\n\n" + QUESTION)
+                                      + NEEDLE + "\n\n" + tk.decode(h[n // 2:]) + "\n\n" + (a.question or QUESTION))
     for lv in a.levels.split(","):
         for name, text in prompts.items():
             kw = {"enable_thinking": lv != "off"}
@@ -186,6 +186,7 @@ if __name__ == "__main__":
     ap.add_argument("--log")
     ap.add_argument("--port", type=int, default=8771)
     ap.add_argument("--prefill-sizes", help="qwen: comma list of document sizes in tokens (use --levels off --n 96)")
+    ap.add_argument("--question", help="prefill sweep: ask this instead of the needle question (e.g. for long replies)")
     ap.add_argument("--model-name", default="qwen", help="qwen / server modes: model name in rows (qwen / muse)")
     ap.add_argument("--model", default=str(Path.home() / "Models/heretic-forge/model"))
     a = ap.parse_args()
