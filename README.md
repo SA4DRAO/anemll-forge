@@ -1,4 +1,108 @@
-# ANEMLL Forge
+# ANEMLL Forge: SA4DRAO fork
+
+A fork of [Anemll/anemll-forge](https://github.com/Anemll/anemll-forge). Everything here was built and measured on
+one M6 Mac mini with 32 GB of memory. It adds Muse Glimmer 1.5 30B on the Neural Engine, a head-to-head comparison
+with Forge's Qwen 3.8 27B, server features for the Qwen server, tooling that fits a 27B quantization run in 32 GB,
+and interpretability experiments. Upstream's own README, with setup and run instructions, follows
+[below](#anemll-forge-upstream) unchanged.
+
+## 1. Muse Glimmer 1.5 30B on the Neural Engine
+
+Muse runs on the Apple Neural Engine from Meta's INT4 release, in two builds:
+- **INT4 exact:** token for token the same output as llama.cpp.
+- **3-bit GPTQ:** the default, fitted with WikiText and repository calibration.
+
+The pieces:
+- **Drafter:** Meta's DFlash-2 drafter runs on the Neural Engine too.
+- **Context:** everything stays on the Neural Engine up to 128K tokens, in context-size entries whose output matches
+  the 4K entry exactly. Above 128K the full-attention layers move to the GPU, up to 1M tokens with an int8 cache.
+- **Heretic variant:** refusal directions recovered and removed; 33.9 tok/s with the drafter, 11.4 without.
+- **Server:** [`scripts/muse_server.py`](scripts/muse_server.py), OpenAI-compatible, with streamed thinking, a prefix
+  cache and Forge's thinking budget.
+
+| Decode, tokens/s | GPU (llama.cpp Q4_K) | Neural Engine, INT4 exact | Neural Engine, 3-bit GPTQ |
+|---|---|---|---|
+| no drafter | 9.7 | 8.0 | 11.6 |
+| with drafter, code | 14.1 | 19.3 | 30.2 |
+| with drafter, story | 8.9 | 12.0 | 18.4 |
+
+Details: [Muse results](docs/results/muse_2026-12-20/RESULTS.md), [build log and status](docs/results/muse_2026-12-20/STATUS.md),
+[Muse's own review of the work](docs/results/muse_2026-12-20/MUSE_REVIEW.md).
+
+## 2. Muse 30B vs Forge Qwen 3.8 27B
+
+Same Mac, same prompts, greedy decoding, three rounds, medians. Full results, data and charts:
+[docs/results/compare_2026-12-22/RESULTS.md](docs/results/compare_2026-12-22/RESULTS.md).
+
+| | Muse 30B, 3-bit GPTQ | Qwen 27B Heretic, 3-bit GPTQ |
+|---|---|---|
+| Decode, drafter on (geomean of 7 prompts, low / medium / high thinking) | 36.9 / 39.4 / 42.6 tok/s | 36.9 / 36.7 / 39.5 tok/s |
+| Decode, drafter off | 11.6 tok/s | 10.8 tok/s |
+| Median thinking tokens (low / medium / high) | 32 / 452 / 975 | 163 / 260 / 293 |
+| Through the server: median seconds to a whole reply (low / medium / high) | 11.2 / 21.7 / 32.9 | 15.6 / 16.6 / 16.2 |
+| Prefill tok/s at 16K / 64K / 120K | 260 / 185 / 129 | 291 / 222 / 169 |
+| ms per drafter check at 16K / 64K / 120K | 133 / 178 / 240 | 113 / 134 / 165 |
+| Thinking off | not possible | yes |
+
+- **Short prompts:** the two decode at the same speed. Muse thinks much longer at medium and high, so Qwen answers
+  sooner there; at low thinking Muse finishes first.
+- **Long context, Muse before vs now:** its attention used to run on the GPU above 4K tokens, with no drafter. Now
+  it reads long prompts 1.2-1.5x faster and, with the drafter, decodes about 3x faster.
+- **Long context, Muse vs Qwen:** Qwen is still faster. It reads prompts 10-31% faster, and each drafter check
+  costs 15-45% less from 4K up.
+- **Recall:** both models found the hidden fact in every long-context run.
+
+## 3. Qwen server features ([`scripts/qwen38_server.py`](scripts/qwen38_server.py))
+
+Speed of the Ultimate-Heretic 27B server, 128K context, drafter on the Neural Engine:
+- **Short prompts:** about 59 tok/s on code and 22 tok/s on prose.
+- **Long prompt:** a 17.9K-token prompt reads at 262 tok/s.
+- **Repeats:** the same prompt sent again gets its first token in 0.3 s.
+
+Sources: [branch benchmark](docs/results/branches_2026-12-12/README.md), [server speed and concurrency](docs/results/heretic_2026-12-12/README.md).
+
+| Feature | How to turn it on | Result |
+|---|---|---|
+| Disk tier for prompt snapshots | `PROMPT_DISK_DIR` (off by default; it stores conversations on disk) | A 17.9K-token prompt pushed out of memory comes back in 0.6 s instead of 65 s. 64K-126K prompts restore in 0.9-1.8 s instead of 5-13 min, with identical output. [Report](docs/REPORT_prompt_disk_tier.md) |
+| Drop requests whose client disconnected | always on | Once dropped a request whose client was still waiting; 36 repeats did not reproduce it |
+| Snapshot that no longer fits the context entry | always on | Dropped instead of failing the request |
+| Background jobs | `"priority": "background"`; [`scripts/idle_worker.py`](scripts/idle_worker.py) | Jobs run only while the server is idle and give way to any new request ([notes](docs/results/idle_work_2026-12-12/README.md)) |
+| OpenTelemetry traces | `OTEL_EXPORTER_OTLP_ENDPOINT` | One span per chat request, with token counts, speed and draft acceptance ([setup](#opentelemetry-tracing)) |
+| Qwen's own MTP layer as the drafter | `MTP_DIR` | Slower: 24 tok/s on code against 59 with DFlash2; kept for experiments |
+| Drafter on the GPU instead of the Neural Engine | `COREAI_DRAFTER_COMPUTE` | About 25% slower ([data](docs/results/drafter_placement/)) |
+
+Tried and not kept: copy drafting from earlier text (prompt lookup). Its gains were within run-to-run noise.
+
+## 4. Tooling for a 32 GB Mac
+
+- **GPTQ, 27B:** `FREE_DONE=1` drops each exported layer, and resumable segments (`START`, `NLAYERS`, `HS_DIR`) let
+  the run fit in 32 GB.
+- **KL evaluation:** the BF16 reference streams from the Hub (`HF_REPO`), so it needs about 12 GB of disk.
+- **LUT export:** `lm_head` is exported on the CPU, so it fits beside its copy.
+- **Power:** a tokens-per-watt benchmark for Apple Silicon, [`tools/mac_toks_per_watt/bench.py`](tools/mac_toks_per_watt/bench.py).
+
+## 5. Experiments on the 27B
+
+All in [`experiments/neurons/`](experiments/neurons/):
+- **Neuron atlas:** for all 17,408 MLP neurons in each of the 64 layers, what each one writes (logit lens) and what
+  activates it, with a browsable page.
+- **Abliteration diff:** what the Heretic abliteration changed in the weights, compared with the base model.
+- **Neuron edits.**
+- **Looped depth:** layers 24-39 run several times, with anchor and LoopCD variants.
+- **Refusal sweep.**
+
+Results are in `experiments/neurons/results/`. A one-page
+[architecture cheatsheet](docs/ARCHITECTURE_CHEATSHEET.md) covers the model's layout.
+
+## Branches
+
+All of the work above is merged into `main`. The feature branches (`feat/*`, `fix/*`, `exp/neuron-atlas`,
+`integration/best`, `wip/box-snapshot-2026-11-04`) are kept for history.
+
+---
+
+# ANEMLL Forge (upstream)
+
 
 **A research project for inference of large dense language models on the M6 Apple Neural Engine.** ANEMLL Forge shares inference code, quantization and conversion workflows, experiments, and lessons about Core AI, Core ML, compiler behavior, and ANE architecture.
 
@@ -17,28 +121,6 @@ The first model is an independent ANEMLL adaptation of **[Qwen/Qwen3.8-27B](http
 Release 0.3 is **M6 only** for now: its packages use the M6's FP8 attention and carry no M5 function set; M5 support for C1 is planned after this release. The hybrid and TP2 are research builds that lower macOS security (below). On held-out agent sessions C1's KL to BF16 + adapter is 0.360, against 0.625 for the exact adapter on the release weights; on generic chat it moves further from BF16 (KL-512 0.076 against 0.052). See the [release 0.3 notes](docs/RELEASE_NOTES_v0.3.md), [three ways to run it](#release-03-three-ways-to-run-it) and [how to run Forge C1](#release-03-the-super-adapter-forge-c1-m6-up-to-96k).
 
 **Ternary-Bonsai-2.5-27B (Pure-ANE, M6 16 GB+)**, branch [`bonsai-2.5`](https://github.com/Anemll/anemll-forge/tree/bonsai-2.5): Pure Apple Neural Engine (0 B GPU, stock macOS security) conversion created using Bonsai by **[Prism ML](https://prismml.com)** ([prism-ml/Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit), `2.15 bpw` body VQ + rank-32 LoRA + 3-bit DFlash2 speculative drafter). Published bundles: **[anemll/anemll-forge-bonsai-2.5-27B-64K](https://huggingface.co/anemll/anemll-forge-bonsai-2.5-27B-64K)** (`32K / 48K / 64K` from one `9.83 GiB` download; M6 16 GB+ verified at `--ctx 48K`, `+12.43 GiB` RAM delta) and **[anemll/anemll-forge-bonsai-2.5-27B-96K](https://huggingface.co/anemll/anemll-forge-bonsai-2.5-27B-96K)** (M6 24/32 GB+). Pure unmodified `xhigh` benchmarks (2,433 problems, zero `THINK_STOP`): MMLU-Redux **92.50%**, AIME 25+26 **91.67%**, GPQA Diamond **85.35%**, LiveCodeBench v6 **83.43%**. Article: [Ternary-to-VQ: Running Bonsai 2.5 27B on the Apple Neural Engine (M6)](https://github.com/Anemll/anemll-forge/blob/bonsai-2.5/docs/papers/Bonsai_on_a_Mac_mini_dark.html) ([rendered preview](https://htmlpreview.github.io/?https://github.com/Anemll/anemll-forge/blob/bonsai-2.5/docs/papers/Bonsai_on_a_Mac_mini_dark.html)). Clone with `git clone -b bonsai-2.5 https://github.com/Anemll/anemll-forge.git`.
-
-**Muse Glimmer 1.5 30B on the Neural Engine vs Forge Qwen 3.8 27B** (this fork, branch `feat/muse-ane`; M6 Mac mini,
-32 GB; same prompts, greedy, 3 rounds, medians). Full results, data and charts:
-[docs/results/compare_2026-12-22/RESULTS.md](docs/results/compare_2026-12-22/RESULTS.md).
-
-| | Muse 30B, 3-bit GPTQ | Qwen 27B Heretic, 3-bit GPTQ |
-|---|---|---|
-| Decode, drafter on (geomean of 7 prompts, low / medium / high thinking) | 36.9 / 39.4 / 42.6 tok/s | 36.9 / 36.7 / 39.5 tok/s |
-| Decode, drafter off | 11.6 tok/s | 10.8 tok/s |
-| Median thinking tokens (low / medium / high) | 32 / 452 / 975 | 163 / 260 / 293 |
-| Through the server: median seconds to a whole reply (low / medium / high) | 11.2 / 21.7 / 32.9 | 15.6 / 16.6 / 16.2 |
-| Prefill tok/s at 16K / 64K / 120K | 260 / 185 / 129 | 291 / 222 / 169 |
-| ms per drafter check at 16K / 64K / 120K | 133 / 178 / 240 | 113 / 134 / 165 |
-| Thinking off | not possible | yes |
-
-- On short prompts the two decode at the same speed. Muse thinks much longer at medium and high, so Qwen answers
-  sooner there; at low thinking Muse finishes first.
-- Muse now runs entirely on the Neural Engine up to 128K tokens (context-size entries, output identical to the 4K
-  entry). Before, its attention ran on the GPU above 4K with no drafter; it now reads long prompts 1.2-1.5x faster
-  and, with the drafter, decodes about 3x faster.
-- At long context Qwen is still faster: it reads prompts 10-31% faster and each drafter check costs 15-45% less from
-  4K up. Both found the hidden fact in every long-context run.
 
 The [quantization training guide](docs/QUANTIZATION_TRAINING.md) covers the included GPTQ, centroid fitting, QAT, corpus generation and export materialization code, with source provenance and reproduction limits.
 
