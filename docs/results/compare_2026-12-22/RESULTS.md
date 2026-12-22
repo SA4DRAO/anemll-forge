@@ -32,7 +32,8 @@ long thinking is often drafted 12-16 tokens per check, because the answer repeat
 
 ![Drafter speedup](charts/drafter_speedup.png)
 
-**4. Long context: Muse now runs entirely on the Neural Engine, but Qwen is still faster.** Muse's 13
+**4. Long context: Muse now runs entirely on the Neural Engine. Qwen reads long prompts faster; Muse decodes
+faster up to about 64K, Qwen beyond.** Muse's 13
 full-attention layers used to run on the GPU above 4K tokens, and that path had no drafter. They now run on the
 Neural Engine in context-size entries (4K, 16K, 32K, 64K, 128K), as Forge does for Qwen; every entry gives exactly
 the 4K entry's output (`scripts/muse_ctx_check.py`, `ctxcheck.jsonl`). Through the servers, 3 rounds, both with the
@@ -48,10 +49,16 @@ drafter:
 - **Against the old path**, Muse reads long prompts 1.2-1.5x faster. Without the drafter it decodes 9-24% faster
   (8.5 vs 7.8 tok/s at 64K). With the drafter, which the old path could not run, it decodes about 3x faster (24.6 vs
   7.8 tok/s at 64K); most of that 3x is the drafter.
-- **Against Qwen**, Muse loses at every size. Qwen reads prompts 10-31% faster from 4K up, and its drafter check costs
-  less at every size: 3% at 1K, 15-18% from 4K to 32K, 33% at 64K and 45% at 120K. The two drafters accept about the
-  same number of tokens per check over full replies (point 3), so expect Qwen to generate faster at every length, by
-  more as the context grows.
+- **Against Qwen, reading:** Qwen reads prompts faster from 16K up, by 5% at 16K and 26% at 120K, and its drafter
+  check costs less at every size (108 vs 122 ms at 1K, 163 vs 240 ms at 120K).
+- **Against Qwen, decoding** (the context sweep below: 512-token replies, 3 rounds, both servers, drafter on): Muse's
+  drafter gets more tokens per check (summary 4.4 vs 3.0 at 1K, 2.7 vs 2.2 at 120K), which outweighs its costlier
+  check up to about 64K. A 300-word summary decodes at 36.8 vs 28.1 tok/s at 1K, 23.3 vs 19.3 at 32K and 16.4 vs
+  15.1 at 64K; at 120K Qwen wins, 13.7 vs 11.3. Verbatim copying follows the same pattern (77.6 vs 72.8 at 1K, 21.0
+  vs 24.1 at 120K). One caveat: about half of Muse's tokens are thinking (it cannot turn thinking off), while Qwen's
+  are all answer, so part of Muse's acceptance edge may be its thinking being easier to draft.
+- An earlier version of this point said Qwen should generate faster at every length. The sweep shows that holds only
+  above about 64K.
 - **The decode column in the full table below favours Muse** at 16K and up (19.4 vs 13.6 tok/s at 120K). That is
   acceptance on very short replies, not engine speed: Qwen's reply is 9 tokens (2-5 checks) at 1.8-4.5 tokens per
   check, Muse's is about 60 tokens (mostly thinking) at 2.9-4.7. Do not read it as Muse decoding faster.
@@ -229,6 +236,25 @@ Muse now runs its full-attention layers on the Neural Engine in context-size ent
 | 64,000 | 185 | 222 | 24.6 | 16.7 | 178 / 134 | 126 / 7.8 | 3 |
 | 120,000 | 129 | 169 | 19.4 | 13.6 | 240 / 165 | – | 3 |
 
+### Context sweep, both on the Neural Engine, drafter on (`ctx_sweep.jsonl`)
+
+Through each server, 3 rounds, medians. The document is in the system message with a unique first line; the summary request reads it cold, the copy request reuses it from the prefix cache. Up to 512 new tokens. Qwen thinking off; Muse thinking low (it cannot turn thinking off; its thinking tokens count as decode). Same text for both; Muse's tokenizer makes about 8% fewer tokens of it. Every Muse reply used the full 512 tokens (about 256 of them thinking); Qwen's summaries finished on their own, so compare speeds, not answers.
+
+| size | model | prompt tokens | prefill tok/s | summary tok/s | summary tokens/check | copy tok/s | copy tokens/check | ms per check | Muse thinking tokens (summary / copy) | rounds |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1K | muse | 1,259 | 269 | 36.8 | 4.41 | 77.6 | 9.46 | 122 | 260 / 265 | 3 |
+| 1K | qwen | 1,232 | 268 | 28.1 | 3.04 | 72.8 | 7.88 | 108 | – | 3 |
+| 4K | muse | 4,241 | 286 | 28.0 | 3.66 | 50.3 | 6.57 | 131 | 79 / 257 | 3 |
+| 4K | qwen | 4,529 | 285 | 25.1 | 2.71 | 41.6 | 4.49 | 108 | – | 3 |
+| 16K | muse | 15,151 | 272 | 25.9 | 3.44 | 53.7 | 7.06 | 131 | 257 / 256 | 3 |
+| 16K | qwen | 16,626 | 285 | 21.5 | 2.57 | 37.4 | 4.45 | 119 | – | 3 |
+| 32K | muse | 30,789 | 241 | 23.3 | 3.40 | 35.7 | 5.23 | 146 | 259 / 258 | 3 |
+| 32K | qwen | 33,830 | 263 | 19.3 | 2.59 | 30.4 | 4.06 | 134 | – | 3 |
+| 64K | muse | 59,702 | 190 | 16.4 | 2.89 | 27.6 | 4.88 | 177 | 257 / 256 | 3 |
+| 64K | qwen | 65,739 | 220 | 15.1 | 2.24 | 25.9 | 3.85 | 148 | – | 3 |
+| 120K | muse | 110,458 | 134 | 11.3 | 2.71 | 21.0 | 5.01 | 240 | 162 / 257 | 3 |
+| 120K | qwen | 119,806 | 169 | 13.7 | 2.24 | 24.1 | 3.94 | 163 | – | 3 |
+
 ### Through the servers (client timings, drafter on)
 
 | model | thinking | prompt | first token s | first answer token s | total s | stream tok/s | answer chars/s | finished |
@@ -304,12 +330,21 @@ MUSE_OUT=<dir> QUANT=gptq3 GPTQ_OUT=<gptq-v2 dir> .venv-convert/bin/python corea
   / xhigh (`enable_thinking: false` maps to low).
 - Same thinking budget rule as Forge's Qwen server; at the budget it closes the thinking and opens the answer.
 - Prefix cache: the last request's cache is kept, so a follow-up turn only reads the new part (checked: a 658-token
-  follow-up reused 172 tokens; the same prompt sent twice reused all but its last token).
-- Greedy only, one request at a time. Up to the build's largest context entry (128K) everything runs on the Neural
+  follow-up reused 172 tokens; the same 16.7K prompt sent twice took 4 s instead of 65 s; another question on the
+  same 16.7K document took 2 s). Muse's sliding-window layers keep only the last 2,048 positions, so the server
+  snapshots those rings (about 0.1 GB each, up to 3) at the start of the last message and of the last 64-token piece.
+- Disk tier (`PROMPT_DISK_DIR`), as in Forge's Qwen server: a 16.7K prompt came back from disk in 4 s after another
+  prompt replaced it, and in 5 s after a restart, with the same reply.
+- Tool calls (OpenAI `tools` / `tool_calls`, streamed and not), sampling (temperature, top_p, top_k, min_p,
+  presence, DRY, seed; defaults from Muse's generation_config) with distribution-preserving speculative acceptance,
+  stop strings, loop guard, background priority with preemption, cancel on client disconnect, CORS, OpenTelemetry.
+  [`server_features.py`](../../../scripts/compare/server_features.py) checks all of it on the model: 16 of 16 pass.
+- One request at a time. Up to the build's largest context entry (128K) everything runs on the Neural
   Engine; a larger `--ctx` switches to the GPU-attention engine (`--kv f16|i8`, up to 1M tokens).
 - Checked against the engine ([`server_smoke.py`](../../../scripts/compare/server_smoke.py)): streamed and non-streamed
   replies match, the cache and budget work, and the reply equals the engine's own run from the same round of
   conditions (494 tokens; an engine run in an earlier round gave 486, see the note on rounds above).
+- Start and stop it with [`scripts/muse_server.sh`](../../../scripts/muse_server.sh) `start | stop | restart | status | log`.
 
 ## Reproduce
 

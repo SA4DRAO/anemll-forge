@@ -227,7 +227,7 @@ class Muse:
         self.dr = R.Drafter(self.eng) if draft else None
         self.ctx = self.eng.ctx
         self.seq = []           # tokens whose K / V are committed (positions 0 .. eng.pos - 1)
-        self.snap = None        # ring state at the end of the last prompt (see _take_snap)
+        self.snaps = []         # ring states at points of the last prompts (see _take_snap)
         self.lock = threading.Lock()
         self.waiting, self.waiting_lock, self.last_foreground = 0, threading.Lock(), time.time()
         self.prefill_stats = self.decode_stats = None
@@ -303,10 +303,12 @@ class Muse:
             held = set(self.dr.pending[1].tolist()) if r is self.dr and self.dr.pending is not None else set()
             if L and not all(r.slot_pos[p % r.W] == p or p in held for p in need):
                 L = 0
-        sn = self.snap
-        if L == 0 and sn is not None and sn["pos"] <= len(ids) - 1 and list(ids[:sn["pos"]]) == sn["ids"] \
-                and self.eng.pos >= sn["pos"] and self.seq[:sn["pos"]] == sn["ids"]:
-            self._load_snap()   # the rings moved on since: put back their state at the end of the last prompt
+        ok = [sn for sn in self.snaps if sn["pos"] <= len(ids) - 1 and self.eng.pos >= sn["pos"]
+              and list(ids[:sn["pos"]]) == sn["ids"] and self.seq[:sn["pos"]] == sn["ids"]]
+        self.snaps = ok          # the others no longer match the committed tokens
+        if L == 0 and ok:
+            sn = max(ok, key=lambda x: x["pos"])
+            self._load_snap(sn)  # the rings moved on since: put back their state at that point
             L = sn["pos"]
         if L == 0:
             self.eng.reset()
@@ -326,16 +328,16 @@ class Muse:
         return out
 
     def _take_snap(self, ids):
-        """Copy the sliding / drafter rings at the end of a prompt (all but its last token): a later request that
-        shares that prefix rewinds here, since the reply overwrites ring slots the prefix still needs."""
+        """Copy the sliding / drafter rings at the current position (a point in the prompt being read): a later
+        request that shares that prefix rewinds here, since the reply overwrites ring slots the prefix still needs."""
         dr = self.dr
         pend = dr.pending if dr is not None and dr.pending is not None else None
-        self.snap = {"pos": self.eng.pos, "ids": list(ids), "rings": [a.copy() for a in self._rings()],
+        keep = [x for x in self.snaps if x["pos"] < self.eng.pos][-2:]   # at most 3, ~0.1 GB each
+        self.snaps = keep + [{"pos": self.eng.pos, "ids": list(ids), "rings": [a.copy() for a in self._rings()],
                      "eslot": self.eng.slot_pos.copy(), "dslot": dr.slot_pos.copy() if dr is not None else None,
-                     "pend": (pend[0].copy(), pend[1].copy()) if pend is not None else None}
+                     "pend": (pend[0].copy(), pend[1].copy()) if pend is not None else None}]
 
-    def _load_snap(self):
-        sn = self.snap
+    def _load_snap(self, sn):
         for a, b in zip(self._rings(), sn["rings"]):
             a[...] = b
         self.eng.slot_pos = sn["eslot"].copy()
@@ -369,14 +371,18 @@ class Muse:
         L = self._reuse(ids)
         lg = None
         cuts = sorted({L} | set(range((L // 64 + 1) * 64, len(ids), 64))) + [len(ids)]   # 64-aligned, as a cold run
+        starts = [k for k, t in enumerate(ids) if t == START][-2:]   # [last message, the assistant prompt]
+        last_msg = starts[0] if starts else 0
+        marks = {cuts[-2], last_msg // 64 * 64}
         for i, j in zip(cuts, cuts[1:]):
-            if j == len(ids) and (self.snap is None or self.snap["ids"] != list(ids[:i])):
-                # the last piece: snapshot the rings (and save to disk) here, so a repeat or a follow-up turn
-                # recomputes only this piece, exactly as now
+            if i in marks and not any(x["pos"] == i for x in self.snaps):
+                # snapshot the rings here: at the last piece (a repeat or a follow-up turn recomputes only that
+                # piece, exactly as now) and before the last message (another question on the same document)
                 self.seq = list(ids[:i])
                 self._take_snap(ids[:i])
-                if self.disk is not None and i - L >= self.disk.save_gap:
-                    self.disk.save(self, ids[:i])
+            if j == len(ids) and self.disk is not None and i - L >= self.disk.save_gap:
+                self.seq = list(ids[:i])
+                self.disk.save(self, ids[:i])
             if cancel():
                 self.seq = list(ids[:i])
                 log(f"prefill: client disconnected at {i}/{len(ids)} tok; kept for a retry")

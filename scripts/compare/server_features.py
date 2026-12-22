@@ -165,6 +165,9 @@ if a.phase == "all":
     r2, s2 = chat(A, 64)
     a1, a2 = (x["choices"][0]["message"].get("content") for x in (r1, r2))
     ok(s2 < s1 / 3 and a1 == a2, f"long prompt {r1['usage']['prompt_tokens']} tok: cold {s1:.1f}s, repeat {s2:.1f}s, same {a1 == a2}")
+    A2 = A[:1] + [{"role": "user", "content": "Name one file this document mentions."}]
+    _, s4 = chat(A2, 64)
+    ok(s4 < s1 / 3, f"same document, another question: {s4:.1f}s (cold {s1:.1f}s)")
     B = [{"role": "system", "content": "Notes:\n\n" + doc(120000)[60000:]}, {"role": "user", "content": "List two topics."}]
     _, sb = chat(B, 64)
     r3, s3 = chat(A, 64)

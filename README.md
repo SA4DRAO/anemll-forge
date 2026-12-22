@@ -17,8 +17,9 @@ The pieces:
 - **Context:** everything stays on the Neural Engine up to 128K tokens, in context-size entries whose output matches
   the 4K entry exactly. Above 128K the full-attention layers move to the GPU, up to 1M tokens with an int8 cache.
 - **Heretic variant:** refusal directions recovered and removed; 33.9 tok/s with the drafter, 11.4 without.
-- **Server:** [`scripts/muse_server.py`](scripts/muse_server.py), OpenAI-compatible, with streamed thinking, a prefix
-  cache and Forge's thinking budget.
+- **Server:** [`scripts/muse_server.py`](scripts/muse_server.py), OpenAI-compatible, with the Qwen server's features:
+  tool calls, sampling, streamed thinking, a prefix cache and disk tier, cancel on disconnect, background jobs and
+  Forge's thinking budget. Checked end to end on the model, 16 of 16 ([`server_features.py`](scripts/compare/server_features.py)).
 
 | Decode, tokens/s | GPU (llama.cpp Q4_K) | Neural Engine, INT4 exact | Neural Engine, 3-bit GPTQ |
 |---|---|---|---|
@@ -42,14 +43,17 @@ Same Mac, same prompts, greedy decoding, three rounds, medians. Full results, da
 | Through the server: median seconds to a whole reply (low / medium / high) | 11.2 / 21.7 / 32.9 | 15.6 / 16.6 / 16.2 |
 | Prefill tok/s at 16K / 64K / 120K | 260 / 185 / 129 | 291 / 222 / 169 |
 | ms per drafter check at 16K / 64K / 120K | 133 / 178 / 240 | 113 / 134 / 165 |
+| Decode, 300-word summary of a 1K / 32K / 64K / 120K document | 36.8 / 23.3 / 16.4 / 11.3 tok/s | 28.1 / 19.3 / 15.1 / 13.7 tok/s |
 | Thinking off | not possible | yes |
 
 - **Short prompts:** the two decode at the same speed. Muse thinks much longer at medium and high, so Qwen answers
   sooner there; at low thinking Muse finishes first.
 - **Long context, Muse before vs now:** its attention used to run on the GPU above 4K tokens, with no drafter. Now
   it reads long prompts 1.2-1.5x faster and, with the drafter, decodes about 3x faster.
-- **Long context, Muse vs Qwen:** Qwen is still faster. It reads prompts 10-31% faster, and each drafter check
-  costs 15-45% less from 4K up.
+- **Long context, Muse vs Qwen:** Qwen reads long prompts 5-26% faster from 16K up, and each drafter check costs less.
+  Muse's drafter gets more tokens per check, so Muse decodes faster up to about 64K and Qwen beyond
+  ([chart](docs/results/compare_2026-12-22/charts/ane_scaling.png)). About half of Muse's tokens there are thinking,
+  which Muse cannot turn off.
 - **Recall:** both models found the hidden fact in every long-context run.
 
 ## 3. Qwen server features ([`scripts/qwen38_server.py`](scripts/qwen38_server.py))

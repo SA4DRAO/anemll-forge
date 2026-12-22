@@ -361,9 +361,75 @@ def longctx():
     return md
 
 
+def scaling():
+    """ctx_sweep.jsonl -> charts/ane_scaling.png and a table: both models on the ANE through their servers, drafter
+    on, 3 rounds. Per size: a summary that reads the document cold (prefill + prose decode), then a verbatim copy
+    that reuses it from the prefix cache (repetitive decode)."""
+    rows = jl("ctx_sweep.jsonl")
+    if not rows:
+        return []
+    g = group(rows, ["model", "task", "size"])
+    sizes = sorted({r["size"] for r in rows})
+    models = [m for m in MAIN if any(r["model"] == m for r in rows)]
+
+    def stat(m, task, n, key):
+        return med([r[key] for r in g.get((m, task, n), [])])
+
+    panels = [("summary", "prefill_tok_s", "prefill tokens/s", "{:.0f}"),
+              ("summary", "tok_s", "decode tokens/s: 300-word summary", "{:.1f}"),
+              ("copy", "tok_s", "decode tokens/s: verbatim copy", "{:.1f}"),
+              (None, "ms_per_check", "ms per drafter check (lower is better)", "{:.0f}")]
+    fig, axs = plt.subplots(2, 2, figsize=(13, 8.4))
+    for ax, (task, key, lab, fmt) in zip(axs.flat, panels):
+        ser = {}
+        for i, m in enumerate(models):
+            pts = []
+            for n in sizes:
+                x = stat(m, "summary", n, "prompt_tokens")
+                y = stat(m, task, n, key) if task else med([stat(m, t, n, key) for t in ("summary", "copy")])
+                if x and y:
+                    pts.append((x, y))
+            ser[m] = pts
+            ax.plot([p[0] for p in pts], [p[1] for p in pts], "-o", color=C[i], lw=2, ms=8, label=NAME[m])
+        for i, m in enumerate(models):
+            other = ser[models[1 - i]] if len(models) > 1 else []
+            for k, (x, y) in enumerate(ser[m]):
+                up = k >= len(other) or y >= other[k][1]
+                ax.annotate(fmt.format(y), (x, y), textcoords="offset points", xytext=(0, 8 if up else -14),
+                            ha="center", fontsize=8, color=INK)
+        ax.set_xscale("log"); style(ax, lab); ax.set_xlabel("prompt tokens", color=INK2); ax.set_ylim(bottom=0)
+        ax.set_ylim(top=ax.get_ylim()[1] * 1.08)
+    fig.legend(*axs[0, 0].get_legend_handles_labels(), frameon=False, labelcolor=INK, loc="upper right", ncol=2,
+               fontsize=9)
+    fig.suptitle("Both on the Neural Engine, drafter on: speed as the context grows (servers, 3 rounds, medians)",
+                 color=INK, fontsize=11, x=0.01, ha="left")
+    save(fig, "ane_scaling.png")
+    md = ["### Context sweep, both on the Neural Engine, drafter on (`ctx_sweep.jsonl`)", "",
+          "Through each server, 3 rounds, medians. The document is in the system message with a unique first line; "
+          "the summary request reads it cold, the copy request reuses it from the prefix cache. Up to 512 new tokens. "
+          "Qwen thinking off; Muse thinking low (it cannot turn thinking off; its thinking tokens count as decode). "
+          "Same text for both; Muse's tokenizer makes about 8% fewer tokens of it. Every Muse reply used the full 512 "
+          "tokens (about 256 of them thinking); Qwen's summaries finished on their own, so compare speeds, not answers.", "",
+          "| size | model | prompt tokens | prefill tok/s | summary tok/s | summary tokens/check | copy tok/s | "
+          "copy tokens/check | ms per check | Muse thinking tokens (summary / copy) | rounds |",
+          "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for n in sizes:
+        for m in models:
+            if not g.get((m, "summary", n)):
+                continue
+            th = f"{stat(m, 'summary', n, 'think_tokens'):.0f} / {stat(m, 'copy', n, 'think_tokens') or 0:.0f}" if m == "muse" else "–"
+            md.append(f"| {n // 1000}K | {m} | {stat(m, 'summary', n, 'prompt_tokens'):,.0f} | "
+                      f"{f(stat(m, 'summary', n, 'prefill_tok_s'), '{:.0f}')} | {f(stat(m, 'summary', n, 'tok_s'))} | "
+                      f"{f(stat(m, 'summary', n, 'tok_per_check'), '{:.2f}')} | {f(stat(m, 'copy', n, 'tok_s'))} | "
+                      f"{f(stat(m, 'copy', n, 'tok_per_check'), '{:.2f}')} | "
+                      f"{f(med([stat(m, t, n, 'ms_per_check') for t in ('summary', 'copy')]), '{:.0f}')} | {th} | "
+                      f"{len(g[(m, 'summary', n)])} |")
+    return md
+
+
 def main():
     R = runs()
-    md = charts_and_tables(R) + [""] + quants(R) + [""] + prefill() + [""] + longctx() + [""] + server()
+    md = charts_and_tables(R) + [""] + quants(R) + [""] + prefill() + [""] + longctx() + [""] + scaling() + [""] + server()
     p = D / "RESULTS.md"
     s = p.read_text()
     a, b = "<!-- auto:start -->", "<!-- auto:end -->"
