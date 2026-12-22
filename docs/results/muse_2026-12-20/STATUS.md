@@ -149,3 +149,12 @@ INT4 9.0/11.1/37.2 ms (T=8/16/64), LUT4 7.4/7.8/12.4, vq3 (MLP 3-bit vector LUT 
   crashed and restarted, after which every cached build failed to load (nilError) until recompiled. The Muse loader
   now purges and recompiles such a package once (load_pkg), as the Qwen server already did. The compiler service also
   holds ~1.3 GB of disk per package it compiles until it restarts.
+
+## 2026-12-22 afternoon: long context on the Neural Engine
+- [x] Full-attention layers on the ANE in context-size entries 16K / 32K / 64K / 128K (build `--ctxs`, Engine switches
+      size as the sequence grows); every size gives the 4K entry's exact logits (scripts/muse_ctx_check.py).
+      Build: SSD muse-models/coreai-gptq3v2-long (13 chunks, 15 entries each, 772 MB; ~739 MB compile cache each).
+- [x] Long-context sweep vs Qwen, 3 rounds, both servers with the drafter: ../compare_2026-12-22/RESULTS.md point 4.
+      64K: prefill 185 tok/s (GPU path 126, Qwen 222), decode 24.6 tok/s (GPU path 7.8). 120K: 129 tok/s prefill.
+- Open: prompt reading and the drafter check still cost more than Qwen's at 64K+ (178 vs 134 ms per check at 64K);
+  candidates: an INT8 cache as in Forge, wider history slices for the 64-row prefill entries.

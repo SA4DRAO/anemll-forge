@@ -286,9 +286,77 @@ def server():
     return md
 
 
+def ms_check(r):
+    """Time per drafter check from the server log line (Qwen: ms/cycle; Muse: decode time / checks)."""
+    ll = r.get("log_line") or ""
+    if r["model"] == "qwen":
+        m = re.search(r"ms/cycle ([\d.]+)", ll)
+        return float(m[1]) if m else None
+    m = re.search(r"([\d.]+) tok/check", ll)
+    return 1000 * r["decode_s"] / (r["gen_tokens"] / float(m[1])) if m and r.get("decode_s") else None
+
+
+def longctx():
+    """longctx.jsonl: Muse all on the ANE (context-size entries) vs Qwen, both servers with the drafter, same harness."""
+    rows = jl("longctx.jsonl")
+    if not rows:
+        return []
+    pts = defaultdict(list)
+    for r in rows:
+        if r.get("prefill_s"):
+            pts[(r["model"], int(r["prompt"].removeprefix("prefill")))].append(
+                (r["prompt_tokens"], r["prompt_tokens"] / r["prefill_s"], r["tok_s"], r.get("found"), ms_check(r)))
+    old = defaultdict(list)    # the earlier Muse long-context engine (GPU attention, no drafter), prefill.jsonl
+    for r in jl("prefill.jsonl"):
+        if r["model"] == "muse":
+            old[r["prompt_tokens"] // 1000].append((r["prompt_tokens"], r["prefill_tok_s"], r["decode_tok_s"]))
+    md = ["### Long context, all on the Neural Engine (drafter on, through the servers)", "",
+          "Muse now runs its full-attention layers on the Neural Engine in context-size entries (4K, 16K, 32K, 64K, "
+          "128K), like Forge does for Qwen. Same document-and-question prompts and harness for both models; decode is "
+          f"the reply after the document (96 tokens at most). Hidden fact found: "
+          f"{sum(bool(p[3]) for v in pts.values() for p in v)} of {sum(len(v) for v in pts.values())} runs.", "",
+          "| prompt tokens | Muse prefill tok/s | Qwen prefill tok/s | Muse decode tok/s | Qwen decode tok/s | "
+          "ms per drafter check, Muse / Qwen | Muse before (GPU attention): prefill / decode | rounds |",
+          "|---|---|---|---|---|---|---|---|"]
+    sizes = sorted({k[1] for k in pts})
+    ser = {m: [(med([p[0] for p in pts[(m, n)]]), med([p[1] for p in pts[(m, n)]]), med([p[2] for p in pts[(m, n)]]))
+               if pts.get((m, n)) else None for n in sizes] for m in MAIN}
+    for i, n in enumerate(sizes):
+        mu, qw = ser["muse"][i], ser["qwen"][i]
+        o = old.get(round(mu[0] / 1000)) if mu else None
+        ob = f"{med([p[1] for p in o]):.0f} / {med([p[2] for p in o]):.1f}" if o else "–"
+        ms = [med([p[4] for p in pts[(m, n)]]) if pts.get((m, n)) else None for m in MAIN]
+        md.append(f"| {n:,} | {f(mu and mu[1], '{:.0f}')} | {f(qw and qw[1], '{:.0f}')} | {f(mu and mu[2])} | "
+                  f"{f(qw and qw[2])} | {f(ms[0], '{:.0f}')} / {f(ms[1], '{:.0f}')} | {ob} | "
+                  f"{max(len(pts.get((m, n), [])) for m in MAIN)} |")
+    fig, axs = plt.subplots(1, 2, figsize=(14, 3.9))
+    ok = sorted(old)
+    for ax, j, lab in ((axs[0], 1, "prefill tokens/s"), (axs[1], 2, "decode tokens/s (reply after the document)")):
+        for i, m in enumerate(MAIN):
+            o = [v for k, v in ser.items() if k != m][0]
+            xy = [(v[0], v[j], o[k][j] if o[k] else None) for k, v in enumerate(ser[m]) if v]
+            ax.plot([p[0] for p in xy], [p[1] for p in xy], "-o", color=C[i], lw=2, ms=8,
+                    label=NAME[m] + (", all ANE" if m == "muse" else ""))
+            for x, y, yo in xy:   # label on the outer side of the pair, so crossing lines don't collide
+                up = yo is None or y >= yo
+                ax.annotate(f"{y:.0f}", (x, y), textcoords="offset points", xytext=(0, 8 if up else -14), ha="center",
+                            fontsize=8, color=INK)
+        if ok:
+            ax.plot([med([p[0] for p in old[k]]) for k in ok], [med([p[j] for p in old[k]]) for k in ok], "--o", color=C[2],
+                    lw=2, ms=8, label="Muse before (GPU attention, no drafter)")
+        ax.set_xscale("log")
+        style(ax, lab)
+        ax.set_xlabel("prompt tokens", color=INK2)
+        ax.set_ylim(bottom=0)
+    fig.legend(*axs[0].get_legend_handles_labels(), frameon=False, labelcolor=INK, loc="upper right", ncol=3, fontsize=8.5)
+    fig.suptitle("Long context", color=INK, fontsize=11, x=0.01, ha="left")
+    save(fig, "long_context.png")
+    return md
+
+
 def main():
     R = runs()
-    md = charts_and_tables(R) + [""] + quants(R) + [""] + prefill() + [""] + server()
+    md = charts_and_tables(R) + [""] + quants(R) + [""] + prefill() + [""] + longctx() + [""] + server()
     p = D / "RESULTS.md"
     s = p.read_text()
     a, b = "<!-- auto:start -->", "<!-- auto:end -->"
