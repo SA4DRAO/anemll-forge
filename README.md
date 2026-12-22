@@ -18,6 +18,28 @@ Release 0.3 is **M6 only** for now: its packages use the M6's FP8 attention and 
 
 **Ternary-Bonsai-2.5-27B (Pure-ANE, M6 16 GB+)**, branch [`bonsai-2.5`](https://github.com/Anemll/anemll-forge/tree/bonsai-2.5): Pure Apple Neural Engine (0 B GPU, stock macOS security) conversion created using Bonsai by **[Prism ML](https://prismml.com)** ([prism-ml/Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit), `2.15 bpw` body VQ + rank-32 LoRA + 3-bit DFlash2 speculative drafter). Published bundles: **[anemll/anemll-forge-bonsai-2.5-27B-64K](https://huggingface.co/anemll/anemll-forge-bonsai-2.5-27B-64K)** (`32K / 48K / 64K` from one `9.83 GiB` download; M6 16 GB+ verified at `--ctx 48K`, `+12.43 GiB` RAM delta) and **[anemll/anemll-forge-bonsai-2.5-27B-96K](https://huggingface.co/anemll/anemll-forge-bonsai-2.5-27B-96K)** (M6 24/32 GB+). Pure unmodified `xhigh` benchmarks (2,433 problems, zero `THINK_STOP`): MMLU-Redux **92.50%**, AIME 25+26 **91.67%**, GPQA Diamond **85.35%**, LiveCodeBench v6 **83.43%**. Article: [Ternary-to-VQ: Running Bonsai 2.5 27B on the Apple Neural Engine (M6)](https://github.com/Anemll/anemll-forge/blob/bonsai-2.5/docs/papers/Bonsai_on_a_Mac_mini_dark.html) ([rendered preview](https://htmlpreview.github.io/?https://github.com/Anemll/anemll-forge/blob/bonsai-2.5/docs/papers/Bonsai_on_a_Mac_mini_dark.html)). Clone with `git clone -b bonsai-2.5 https://github.com/Anemll/anemll-forge.git`.
 
+**Muse Glimmer 1.5 30B on the Neural Engine vs Forge Qwen 3.8 27B** (this fork, branch `feat/muse-ane`; M6 Mac mini,
+32 GB; same prompts, greedy, 3 rounds, medians). Full results, data and charts:
+[docs/results/compare_2026-12-22/RESULTS.md](docs/results/compare_2026-12-22/RESULTS.md).
+
+| | Muse 30B, 3-bit GPTQ | Qwen 27B Heretic, 3-bit GPTQ |
+|---|---|---|
+| Decode, drafter on (geomean of 7 prompts, low / medium / high thinking) | 36.9 / 39.4 / 42.6 tok/s | 36.9 / 36.7 / 39.5 tok/s |
+| Decode, drafter off | 11.6 tok/s | 10.8 tok/s |
+| Median thinking tokens (low / medium / high) | 32 / 452 / 975 | 163 / 260 / 293 |
+| Through the server: median seconds to a whole reply (low / medium / high) | 11.2 / 21.7 / 32.9 | 15.6 / 16.6 / 16.2 |
+| Prefill tok/s at 16K / 64K / 120K | 260 / 185 / 129 | 291 / 222 / 169 |
+| ms per drafter check at 16K / 64K / 120K | 133 / 178 / 240 | 113 / 134 / 165 |
+| Thinking off | not possible | yes |
+
+- On short prompts the two decode at the same speed. Muse thinks much longer at medium and high, so Qwen answers
+  sooner there; at low thinking Muse finishes first.
+- Muse now runs entirely on the Neural Engine up to 128K tokens (context-size entries, output identical to the 4K
+  entry). Before, its attention ran on the GPU above 4K with no drafter; it now reads long prompts 1.2-1.5x faster
+  and, with the drafter, decodes about 3x faster.
+- At long context Qwen is still faster: it reads prompts 10-31% faster and each drafter check costs 15-45% less from
+  4K up. Both found the hidden fact in every long-context run.
+
 The [quantization training guide](docs/QUANTIZATION_TRAINING.md) covers the included GPTQ, centroid fitting, QAT, corpus generation and export materialization code, with source provenance and reproduction limits.
 
 **Paper:** [Three Bit MLP Vector Quantization in Apple Neural Engine (PDF)](docs/papers/anemll-forge-v02.pdf) — release 0.2 methods, diagrams, evaluations and references.

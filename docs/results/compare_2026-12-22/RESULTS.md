@@ -11,8 +11,8 @@ runs 11.6 tok/s and Qwen 10.8 tok/s on every prompt.
 
 ![Decode speed, drafter on](charts/decode_drafter_on.png)
 
-**2. Muse thinks much longer, so its answers come later.** Median thinking per reply (drafter on): Muse 32 / 452 /
-975 tokens, Qwen 163 / 260 / 293 at low / medium / high. Through the servers (same thinking budget on both), the
+**2. At medium and high thinking Muse thinks much longer, so its answers come later.** Median thinking per reply
+(drafter on): Muse 32 / 452 / 975 tokens, Qwen 163 / 260 / 293 at low / medium / high; at low Muse thinks less. Through the servers (same thinking budget on both), the
 first answer token arrives after a median of:
 
 | thinking | Muse: first answer token | Muse: whole reply | Qwen: first answer token | Qwen: whole reply |
@@ -32,24 +32,33 @@ long thinking is often drafted 12-16 tokens per check, because the answer repeat
 
 ![Drafter speedup](charts/drafter_speedup.png)
 
-**4. Long context: Muse now runs entirely on the Neural Engine, and it is close to Qwen.** Muse's 13
-full-attention layers used to run on the GPU above 4K tokens, which cost the drafter and most of the speed. They now
-run on the Neural Engine in context-size entries (4K, 16K, 32K, 64K, 128K), as Forge does for Qwen; every entry gives
-exactly the 4K entry's output (`scripts/muse_ctx_check.py`). Through the servers, 3 rounds, both with the drafter:
+**4. Long context: Muse now runs entirely on the Neural Engine, but Qwen is still faster.** Muse's 13
+full-attention layers used to run on the GPU above 4K tokens, and that path had no drafter. They now run on the
+Neural Engine in context-size entries (4K, 16K, 32K, 64K, 128K), as Forge does for Qwen; every entry gives exactly
+the 4K entry's output (`scripts/muse_ctx_check.py`, `ctxcheck.jsonl`). Through the servers, 3 rounds, both with the
+drafter:
 
-| prompt tokens | prefill tok/s, Muse / Qwen | ms per drafter check, Muse / Qwen | Muse before (GPU attention): prefill / decode |
+| prompt tokens | prefill tok/s, Muse / Qwen | ms per drafter check, Muse / Qwen | Muse decode tok/s, no drafter: now / before (GPU attention) |
 |---|---|---|---|
-| 16K | 260 / 291 | 133 / 113 | 217 / 8.5 |
-| 32K | 238 / 268 | 141 / 120 | 177 / 8.1 |
-| 64K | 185 / 222 | 178 / 134 | 126 / 7.8 |
-| 120K | 129 / 169 | 240 / 165 | – |
+| 16K | 260 / 291 | 133 / 113 | 10.6 / 8.5 |
+| 32K | 238 / 268 | 141 / 120 | 9.9 / 8.1 |
+| 64K | 185 / 222 | 178 / 134 | 8.5 / 7.8 |
+| 120K | 129 / 169 | 240 / 165 | 6.5 (128K entry) / – |
 
-Against the old path Muse reads long prompts 1.2-1.5x faster and decodes about 3x faster (24.6 vs 7.8 tok/s at 64K).
-Qwen still reads prompts 12-31% faster from 16K up, and its drafter check costs less at long context (165 vs 240 ms at 120K).
-Muse checks 16 rows to Qwen's 8, and the two drafters accept about the same number of tokens per check (point 3),
-so at 64K and above expect Qwen to be faster per generated token. The measured decode in this test favours Muse
-(19.4 vs 13.6 tok/s at 120K), but Qwen's reply here is only 9 tokens, a few drafter checks, so take its decode numbers
-as rough. The hidden fact was found in all 36 runs.
+- **Against the old path**, Muse reads long prompts 1.2-1.5x faster. Without the drafter it decodes 9-24% faster
+  (8.5 vs 7.8 tok/s at 64K). With the drafter, which the old path could not run, it decodes about 3x faster (24.6 vs
+  7.8 tok/s at 64K); most of that 3x is the drafter.
+- **Against Qwen**, Muse loses at every size. Qwen reads prompts 10-31% faster from 4K up, and its drafter check costs
+  less at every size: 3% at 1K, 15-18% from 4K to 32K, 33% at 64K and 45% at 120K. The two drafters accept about the
+  same number of tokens per check over full replies (point 3), so expect Qwen to generate faster at every length, by
+  more as the context grows.
+- **The decode column in the full table below favours Muse** at 16K and up (19.4 vs 13.6 tok/s at 120K). That is
+  acceptance on very short replies, not engine speed: Qwen's reply is 9 tokens (2-5 checks) at 1.8-4.5 tokens per
+  check, Muse's is about 60 tokens (mostly thinking) at 2.9-4.7. Do not read it as Muse decoding faster.
+- The hidden fact was found in all 36 runs.
+
+The no-drafter "now" numbers come from `muse_ctx_check.py`: a 3,500-token prompt run in each entry. Each entry
+computes attention over its full size, so the cost matches a prompt that fills it.
 
 ![Long context](charts/long_context.png)
 
@@ -94,7 +103,8 @@ summarize (five bullets over a ~700-token WikiText excerpt).
 - **Long context** (`longctx.jsonl`, later the same day): the same documents, 1K-120K tokens, through both servers with
   the drafter on (Muse: 3-bit build with context-size entries, `--ctx 131072`; Qwen: Heretic 128K build), 96 output
   tokens, Muse at thinking low (its thinking budget then closes after 48 tokens), Qwen with thinking off. Timings
-  from each server's log line; 3 rounds.
+  from each server's log line; 3 rounds. Prefill tok/s counts only the tokens actually read: at 4K, Muse's server
+  reused 151 cached prompt tokens, which are left out.
 - **Tokenizers differ** (Muse 202K vocabulary, Qwen 248K), so tokens/s is not the whole story: answer characters/s
   and seconds to a full reply compare the work the reader sees.
 
@@ -208,12 +218,12 @@ Decode here is the 96-token answer after the document: Muse on its long-context 
 
 ### Long context, all on the Neural Engine (drafter on, through the servers)
 
-Muse now runs its full-attention layers on the Neural Engine in context-size entries (4K, 16K, 32K, 64K, 128K), like Forge does for Qwen. Same document-and-question prompts and harness for both models; decode is the reply after the document (96 tokens at most). Hidden fact found: 36 of 36 runs.
+Muse now runs its full-attention layers on the Neural Engine in context-size entries (4K, 16K, 32K, 64K, 128K), like Forge does for Qwen. Same document-and-question prompts and harness for both models; decode is the reply after the document (Qwen 9 tokens, Muse about 60), so it shows drafter acceptance on a short reply more than engine speed; compare engines by ms per drafter check (see point 4). Hidden fact found: 36 of 36 runs.
 
-| prompt tokens | Muse prefill tok/s | Qwen prefill tok/s | Muse decode tok/s | Qwen decode tok/s | ms per drafter check, Muse / Qwen | Muse before (GPU attention): prefill / decode | rounds |
+| prompt tokens | Muse prefill tok/s | Qwen prefill tok/s | Muse decode tok/s | Qwen decode tok/s | ms per drafter check, Muse / Qwen | Muse before (GPU attention, no drafter): prefill / decode | rounds |
 |---|---|---|---|---|---|---|---|
 | 1,000 | 264 | 276 | 25.6 | 39.9 | 116 / 113 | 223 / 8.9 | 3 |
-| 4,000 | 274 | 293 | 28.7 | 40.9 | 126 / 110 | 244 / 8.7 | 3 |
+| 4,000 | 265 | 293 | 28.7 | 40.9 | 126 / 110 | 244 / 8.7 | 3 |
 | 16,000 | 260 | 291 | 27.4 | 19.9 | 133 / 113 | 217 / 8.5 | 3 |
 | 32,000 | 238 | 268 | 27.9 | 24.9 | 141 / 120 | 177 / 8.1 | 3 |
 | 64,000 | 185 | 222 | 24.6 | 16.7 | 178 / 134 | 126 / 7.8 | 3 |

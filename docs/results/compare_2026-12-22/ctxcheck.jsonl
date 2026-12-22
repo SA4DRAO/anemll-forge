@@ -1,0 +1,5 @@
+{"ctx": 4096, "entry_used": 4096, "prefill_tok_s": 223, "decode_tok_s": 11.34, "max_kl_vs_4k": 0.0, "greedy_same": "32/32"}
+{"ctx": 16384, "entry_used": 16384, "prefill_tok_s": 263, "decode_tok_s": 10.57, "max_kl_vs_4k": 0.0, "greedy_same": "32/32"}
+{"ctx": 32768, "entry_used": 32768, "prefill_tok_s": 213, "decode_tok_s": 9.92, "max_kl_vs_4k": 0.0, "greedy_same": "32/32"}
+{"ctx": 65536, "entry_used": 65536, "prefill_tok_s": 153, "decode_tok_s": 8.47, "max_kl_vs_4k": 0.0, "greedy_same": "32/32"}
+{"ctx": 131072, "entry_used": 131072, "prefill_tok_s": 97, "decode_tok_s": 6.45, "max_kl_vs_4k": 0.0, "greedy_same": "32/32"}

@@ -296,6 +296,12 @@ def ms_check(r):
     return 1000 * r["decode_s"] / (r["gen_tokens"] / float(m[1])) if m and r.get("decode_s") else None
 
 
+def prefilled(r):
+    """Tokens actually prefilled: the prompt minus any prefix-cache hit (log line 'prefill N in')."""
+    m = re.search(r"prefill (\d+) in", r.get("log_line") or "")
+    return int(m[1]) if m else r["prompt_tokens"]
+
+
 def longctx():
     """longctx.jsonl: Muse all on the ANE (context-size entries) vs Qwen, both servers with the drafter, same harness."""
     rows = jl("longctx.jsonl")
@@ -305,7 +311,7 @@ def longctx():
     for r in rows:
         if r.get("prefill_s"):
             pts[(r["model"], int(r["prompt"].removeprefix("prefill")))].append(
-                (r["prompt_tokens"], r["prompt_tokens"] / r["prefill_s"], r["tok_s"], r.get("found"), ms_check(r)))
+                (r["prompt_tokens"], prefilled(r) / r["prefill_s"], r["tok_s"], r.get("found"), ms_check(r)))
     old = defaultdict(list)    # the earlier Muse long-context engine (GPU attention, no drafter), prefill.jsonl
     for r in jl("prefill.jsonl"):
         if r["model"] == "muse":
@@ -313,10 +319,11 @@ def longctx():
     md = ["### Long context, all on the Neural Engine (drafter on, through the servers)", "",
           "Muse now runs its full-attention layers on the Neural Engine in context-size entries (4K, 16K, 32K, 64K, "
           "128K), like Forge does for Qwen. Same document-and-question prompts and harness for both models; decode is "
-          f"the reply after the document (96 tokens at most). Hidden fact found: "
+          f"the reply after the document (Qwen 9 tokens, Muse about 60), so it shows drafter acceptance on a short reply "
+          f"more than engine speed; compare engines by ms per drafter check (see point 4). Hidden fact found: "
           f"{sum(bool(p[3]) for v in pts.values() for p in v)} of {sum(len(v) for v in pts.values())} runs.", "",
           "| prompt tokens | Muse prefill tok/s | Qwen prefill tok/s | Muse decode tok/s | Qwen decode tok/s | "
-          "ms per drafter check, Muse / Qwen | Muse before (GPU attention): prefill / decode | rounds |",
+          "ms per drafter check, Muse / Qwen | Muse before (GPU attention, no drafter): prefill / decode | rounds |",
           "|---|---|---|---|---|---|---|---|"]
     sizes = sorted({k[1] for k in pts})
     ser = {m: [(med([p[0] for p in pts[(m, n)]]), med([p[1] for p in pts[(m, n)]]), med([p[2] for p in pts[(m, n)]]))
