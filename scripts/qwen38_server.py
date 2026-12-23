@@ -340,6 +340,8 @@ class PrefillProgress:
 
 
 class Engine:
+    disk = None   # PROMPT_DISK_DIR tier, set in __init__ (a class default for engines built without it)
+
     def __init__(self, a):
         mdir = Path(os.path.expanduser(a.model_dir))
         hf = Path(os.path.expanduser(a.hf))
@@ -942,6 +944,43 @@ def split_output(text, thinking):
     return reasoning.strip(), content.strip(), calls
 
 
+_JSON_NON_STRING_TYPES = ("integer", "number", "boolean", "array", "object", "null")
+
+
+def _schema_expects_json_value(prop) -> bool:
+    """True when a JSON Schema property expects a non-string JSON literal (including nullable
+    `["integer", "null"]` or `anyOf`/`oneOf` forms emitted by Rust schemars / Pydantic / MCP)."""
+    if not isinstance(prop, dict):
+        return False
+    typ = prop.get("type")
+    if isinstance(typ, str):
+        return typ in _JSON_NON_STRING_TYPES
+    if isinstance(typ, list):
+        non_null = [t for t in typ if t != "null"]
+        return bool(non_null) and all(t in _JSON_NON_STRING_TYPES for t in non_null)
+    for key in ("anyOf", "oneOf"):
+        variants = prop.get(key)
+        if isinstance(variants, list) and variants:
+            non_null = [v for v in variants if isinstance(v, dict) and v.get("type") != "null"]
+            if non_null and all(_schema_expects_json_value(v) for v in non_null):
+                return True
+    return False
+
+
+def _parse_typed_arg(v: str):
+    """Parse an XML parameter value expected by JSON Schema to be non-string (int/float/bool/array/object).
+    Handles double-quoted model output like '"120000"' or '"true"' by unwrapping one JSON string layer."""
+    val = json.loads(v)
+    if isinstance(val, str):
+        try:
+            inner = json.loads(val.strip())
+            if not isinstance(inner, str):
+                return inner
+        except json.JSONDecodeError:
+            pass
+    return val
+
+
 def typed_args(name, params, tools):
     schema = {}
     for t in tools or []:
@@ -950,10 +989,9 @@ def typed_args(name, params, tools):
             schema = f.get("parameters", {}).get("properties", {})
     out = {}
     for k, v in params.items():
-        typ = schema.get(k, {}).get("type")
-        if typ in ("integer", "number", "boolean", "array", "object", "null"):
+        if _schema_expects_json_value(schema.get(k)):
             try:
-                out[k] = json.loads(v)
+                out[k] = _parse_typed_arg(v)
                 continue
             except json.JSONDecodeError:
                 pass
@@ -987,7 +1025,7 @@ def stream_calls(region, tools, final):
             end = rest.find("</parameter>")
             args += ("{" if n == 0 else ", ") + json.dumps(key) + ": "
             n += 1
-            typed = props.get(key, {}).get("type") in ("integer", "number", "boolean", "array", "object", "null")
+            typed = _schema_expects_json_value(props.get(key))
             if end < 0:  # value still being generated
                 if not typed:
                     v = rest if final else rest[:max(0, len(rest) - len(PARAM_CLOSE))]
@@ -997,7 +1035,7 @@ def stream_calls(region, tools, final):
             v = v[:-1] if v.endswith("\n") else v
             if typed:
                 try:
-                    args += json.dumps(json.loads(v))
+                    args += json.dumps(_parse_typed_arg(v))
                     continue
                 except json.JSONDecodeError:
                     pass
@@ -1130,7 +1168,8 @@ def make_handler(engine):
                                  "decode": getattr(engine, "decode_stats", None),
                                  "decode_live": getattr(engine, "decode_live", None),
                                  "waiting": getattr(engine, "waiting", 0),
-                                 "idle_s": round(time.time() - getattr(engine, "last_foreground", 0))})
+                                 "idle_s": round(time.time() - getattr(engine, "last_foreground", 0)),
+                                 "power": engine.power_monitor.snapshot() if getattr(engine, "power_monitor", None) else None})
             else:
                 self._json(404, {"error": {"message": "not found"}})
 

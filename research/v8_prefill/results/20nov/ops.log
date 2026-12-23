@@ -1,0 +1,116 @@
+22:34 killed orphaned iorep_sample pid 78825 (g256_e2e tr_s_a, PPID 1, idle output since 08:03, 25% CPU)
+22:44 forge 43835 stopped; restarted served config + DRAFT_PROF=1 DRAFT_TREE_LOG=tree20/chainlog_v1 (chain baseline + tree logs)
+22:57 forge stopped (chain baseline done) for the decomposition probe
+23:06 decomp scratch probe deleted (Core AI entries 1.8 GB via coreai_cache_delete.py --delete, then files)
+23:07 full tree8 build started: v8/build_dec8t_all.sh -> v8_dec8t (TREE_FORM=ctap, t8 at 8/16/32/64K + tdva/tdvba), forge down
+00:25 arm smoke_always: start v8_server_tree.sh (TREE=1 TREE_POLICY=always )
+00:27 arm smoke_topc1: start v8_server_tree.sh (TREE=1 TREE_POLICY=always TREE_TOPC=1 )
+00:28 arm tree8_branched_v1: start v8_server_tree.sh (TREE=1 TREE_POLICY=branched )
+00:41 forge stopped for the GDN WY / conv-form probe
+00:48 gdnwy scratch probe deleted (Core AI entries via coreai_cache_delete.py --delete, then files)
+00:48 Phase B: capture server (served build v8_dec8, port 8771) for gsm8k 0-31 -> /Volumes/SSD4TB/anemll-forge-research/jetspec_pp/capture_gsm8k32_20nov
+00:54 Phase B capture done (32 traces, 915 MB); replay check (forge down)
+01:15 Phase B full J3-R3 replay started (32 traces, rows outcome, swap watchdog +3072 MB: load peaks +2.2 GB then drops)
+01:58 chain16 verify-cost probe (scratch, forge down)
+02:08 chain16 probe deleted (Core AI entries, files)
+02:09 capture humaneval
+02:10 replay humaneval
+02:12 capture mbpp
+02:13 replay mbpp
+02:16 capture mt-bench
+02:19 replay mt-bench
+02:20 replays of humaneval / mbpp were killed by the swap watchdog (started 20 s after the capture server exited); mt-bench replay stopped; rerun with a free-memory gate
+02:21 replay humaneval (free 23 GB)
+02:23 replay mbpp (free 24 GB)
+02:24 code/chat replays restarted (adapter preloaded before the target; watchdog +6144 MB for the load transient: file cache 10 GB, anon 1.7 GB)
+02:24 replay humaneval (free 19 GB)
+02:30 replay mbpp (free 21 GB)
+02:37 replay mt-bench (free 19 GB)
+02:50 mt-bench replay rerun (skip traces shorter than the reader's margin)
+03:11 replay gsm8k 0-7 with --quant adapter:4,head:4 (q_adapter_4_head_4)
+03:22 replay gsm8k 0-7 with --quant adapter:3,head:4 (q_adapter_3_head_4)
+03:32 3-bit adapter replay stopped after 2 traces (acceptance collapsed: clear result)
+03:32 exact-conv tree8 build started: build_dec8t_all.sh TREE_FORM=corr -> v8_dec8tc, GPU tables w_dec8tc (forge down)
+04:48 exact-conv build v8_dec8tc done (9.9 GB, GPU tables w_dec8tc)
+04:48 arm tree8c_topc1: start v8_server_tree.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8tc GM=/Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/w_dec8tc/manifest_best.json TREE=1 TREE_POLICY=always TREE_TOPC=1 )
+05:01 arm chain_v2_ctl: start v8_server_dec8_qk.sh ()
+05:04 arm dec8tc_chain: start v8_server_tree.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8tc GM=/Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/w_dec8tc/manifest_best.json TREE=0 )
+05:07 arm tree8c_branched: start v8_server_tree.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8tc GM=/Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/w_dec8tc/manifest_best.json TREE=1 TREE_POLICY=branched )
+05:20 tree8c benches done; forge (tree server) stopped for B7 (DFlash2 resident size, quant ladder)
+05:20 B7 DFlash2 resident size measured (b7/dflash2_mem2.json); quant ladder started
+05:29 B7 replay --quant adapter:8c,head:8c (b7_adapter_8c_head_8c), gsm8k / humaneval / mbpp 0-7, free 13 GB
+05:49 B7 replay --quant adapter:6,head:6 (b7_adapter_6_head_6), gsm8k / humaneval / mbpp 0-7, free 19 GB
+06:08 B7 replay --quant adapter:lut4 (b7_adapter_lut4), gsm8k / humaneval / mbpp 0-7, free 20 GB
+06:35 B7 replay --quant adapter:lut3 (b7_adapter_lut3), gsm8k / humaneval / mbpp 0-7, free 20 GB
+06:49 B7 LUT3 run stopped after 2 gsm8k traces (acceptance collapsed)
+06:51 B8 replay schedule J1-R1 (bf16), gsm8k / humaneval / mbpp 0-7
+07:08 B8 replay schedule J1-R0 (bf16), gsm8k / humaneval / mbpp 0-7
+07:28 B8 replay schedule J0-R0 (bf16), gsm8k / humaneval / mbpp 0-7
+07:41 B8 ANE LUT6 adapter build (scratch, 3 packages x 4 blocks, forge down) -> tree20/jsp_adapter_ane
+07:47 B8 replay --quant adapter:lut6t,head:lut6t schedule J3-R3
+07:53 B8 replay --quant adapter:lut6t,head:lut6t schedule J0-R0
+07:53 B8 replay --quant adapter:lut6t,head:lut6t schedule J3-R3
+08:16 B8 replay --quant adapter:lut6t,head:lut6t schedule J0-R0
+08:16 B8 scratch ANE adapter build deleted (Core AI entries 3.4 GB via coreai_cache_delete.py --delete, then 3.4 GB of files); LUT6 tensors kept at jetspec_pp/adapter_lut6 (4.2 GB)
+08:34 arm final_served: start v8_server_dec8_qk.sh ()
+08:35 served forge restored on 8765 (v8_server_dec8_qk.sh, pid 62989); smoke replies identical to chain_v1
+08:48 C1 scratch build: one adapter block, full 8K-96K + split parts (tree20/jsp_parts)
+08:51 C2: Splash 1.7.0 GPU-only (--disable-ane, port 8011, 16K) for the ANE-draft / GPU-verify overlap test
+08:56 C2 done; Splash (8011) stopped
+08:57 C3 replay skip all7 (J1-R1)
+09:22 C3 skip-all7 J1-R1 stopped after 5 gsm8k traces (tau 1.10-1.16: collapse); milder skips next
+09:22 C3 replay skip s43 (J1-R1, gsm8k 0-7)
+09:35 C3 replay skip s32s43 (J1-R1, gsm8k 0-7)
+09:42 C3 skip s32s43 stopped (s43 alone already -35%); C4 calibration capture on gsm8k 8-15 (J3-R3, bf16)
+10:08 C4 calibration captured (84 Linears x 4096 rows, 4.5 GB, gsm8k 8-15); GPTQ on CPU + LUT4 replays (lut4t, lut4h) on GPU
+10:08 C4 replay lut4t (--quant adapter:lut4t, LUT dir -)
+10:39 C4 replay lut4h (--quant adapter:lut4rf, LUT dir /Volumes/SSD4TB/anemll-forge-research/jetspec_pp/adapter_lut4h)
+10:39 C4 GPTQ done (84 tensors, calib output err mean 0.71%); lut4hg replay queued after lut4h
+11:02 C4 replay lut4hg (--quant adapter:lut4rf, LUT dir /Volumes/SSD4TB/anemll-forge-research/jetspec_pp/adapter_lut4hg)
+11:25 C4 ANE LUT4 adapter latency build (adapter_lut4hg, in-graph Hadamards, 3 x 4 blocks, 8K; scratch tree20/jsp_adapter_lut4)
+11:33 C1 / C4 scratch ANE builds deleted (Core AI entries, files); kept: jetspec_pp/adapter_lut4h, adapter_lut4hg, calib_inputs (4.5 GB)
+11:35 forge 8765 found down: pid 62989 exited 09:02:55, 6 s into a 5,939-token Pi request (thinking medium), while the C3 replay held 17.6 GB of GPU memory; stdout was /dev/null, no kernel jetsam kill logged; forge had stayed up through C1-C3 (my error: one model at a time)
+11:35 arm final_served2: start v8_server_dec8_qk.sh ()
+11:37 forge 8765 restored (v8_server_dec8_qk.sh, pid 50952); smoke final_served2 identical to final_served
+11:37 forge 8765 restored (v8_server_dec8_qk.sh, pid 50952); smoke final_served2 identical to final_served
+11:50 D1 repro: 6K Pi-shaped prefill on forge alone (pid 50952), swap / vm_stat sampled every 0.5 s
+11:53 D1: forge alone, cold Pi-shaped prefills 7,009 / 7,009 / 6,213 tok: 675 tok/s, swap flat 846.75 MB, wired peak 19.0 GB, forge phys_footprint 5.06 GB; 09:02 exit = forge's swap watchdog (+1536 MB over its 08:34 baseline) during the C3 replay: contention only; jsp_replay.py now refuses while 8765 serves
+11:54 forge 8765 stopped for D2-D3 quiet-machine measurements (idle since 11:52)
+11:54 D2 build: LUT4 hg adapter on the ANE, 3x4 blocks (8K) and 4x3 blocks (8K+32K), scratch tree20/jsp_lut4_b4, jsp_lut4_b3
+12:03 D2 b4 (3 x 4 blocks, 8K, quiet): 7.28 + 7.33 + 7.33 = 21.9 ms per pass; wired +0.83 / 0.86 / 0.86 GB per package after a run (file pages 0.78 GB each move to wired)
+12:10 D2 b3 (4 x 3 blocks, quiet): 8K 22.2 ms, 32K 36.9 ms per pass; wired +0.89 GB per package after a run (both entries bound). D3 GPU LUT4 pass timing (gpu_lut4_pass.py, torch MPS compile_shader)
+12:18 D3 GPU LUT4 adapter (16 rows): best kernel v6_4_64 38.2 ms no-attention pass (59 GB/s; v1-v7 tried, 37.6-218 ms); raw read 150-155 GB/s, torch fp16 M=16 115-118 GB/s, peak 9.3 TFMA/s. D2 J0-R0 LUT4hg acceptance replay
+12:19 D2 replay lut4hg (--quant adapter:lut4rf, LUT dir /Volumes/SSD4TB/anemll-forge-research/jetspec_pp/adapter_lut4hg)
+12:33 D2 J0-R0 LUT4hg replay: 6.07 / 8.53 / 6.59 tok/round (bf16 6.12 / 8.59 / 6.64), lossless. D4 probe build: TREE_FORM=corrx package 0, 8K tree entries, scratch tree20/dec8tx
+12:42 D4: corrx full package 0 exported (59 entries, 1,187 MB) but failed the ANE compile (MLIR MPS to ANEC conversion failed); scratch deleted; per-form probe (layers 0-3, 5 forms)
+13:02 D4 probe 1: corr / corrc (exact cum) on the ANE, 10/12 outputs identical, pend1/2 differ by 1 ulp in kh (36 / 57 elements) and u; the cum row is IDENTICAL (A8's attribution to the decay matmul was wrong): silu(conv + 0) rounds differently from the chain's silu(conv); corrd/corrx/corrx2 ran off the ANE (in-forward index_put); probe 2 with constants + row blend
+13:10 D4 probe 2 (all on the ANE): corrd0 / corrx0 / corrb / corrdb / corrxb all 12/12 bit-identical under chain masks; cost per group corrx0 +4.5% (branched +4.0%), corrxb +5.3%, corr(A8) +11.2%: the one-hot gather ctap@rows is not exact on the ANE, D = ctap - shift is. Full build TREE_FORM=corrx0 -> v8_dec8tx (GW w_dec8tx)
+13:10 D2 scratch builds jsp_lut4_b4 / b3 deleted (Core AI entries, files)
+14:29 D4 full build v8_dec8tx done (TREE_FORM=corrx0, 9.9 GB, GPU tables w_dec8tx; package 0 tree entries 12/12 + 13/13 bit-identical); benches cap3 / topc1 / branched vs chain_v1, then served forge restored
+14:29 arm d4_cap3: start v8_server_tree.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8tx GM=/Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/w_dec8tx/manifest_best.json TREE=1 TREE_POLICY=cap TREE_TOPC=7 TREE_CAP=3 )
+14:45 arm d4_topc1: start v8_server_tree.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8tx GM=/Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/w_dec8tx/manifest_best.json TREE=1 TREE_POLICY=always TREE_TOPC=1 TREE_CAP=7 )
+14:45 D4 cap3 control (served chain entries, <= 3 drafts per cycle): identical to chain_v1 3/9, 2/9, 3/9, 5/9, 7/9 (20/45): the chain's greedy text depends on the cycle split
+14:58 arm d4_branched: start v8_server_tree.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8tx GM=/Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/w_dec8tx/manifest_best.json TREE=1 TREE_POLICY=branched TREE_TOPC=4 TREE_CAP=7 )
+14:58 D4 topc1 (every cycle through the corrx0 tree entry, chain trees): 45/45 identical to chain_v1 at 2K-96K; ms/cycle 112/112/124/139/146 vs 110/108/121/136/144
+15:11 arm final_served3: start v8_server_dec8_qk.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8tx GM=/Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/w_dec8tx/manifest_best.json )
+15:13 D4 branched: 23/45 identical (= the split control), like for like +0.9..3.5% (chat +9%); forge restored 15:11 (pid 50586) smoke identical; D written up
+19:38 E2 replay e2_w4a8tok tensor_J0-R0 (--quant adapter:lut4rf, JSP_ACTQ=tok tensor)
+19:39 E2 replay stopped: the driver's loop expanded '${ONLY:-tok tensor}' as one word (zsh), so JSP_ACTQ='tok tensor'; partial output removed, rerun with ${=ONLY:-...}
+19:39 E2 replay e2_w4a8tok_J0-R0 (--quant adapter:lut4rf, JSP_ACTQ=tok)
+19:58 E2 replay e2_w4a8tensor_J0-R0 (--quant adapter:lut4rf, JSP_ACTQ=tensor)
+20:14 E2 replay e2_w4a8tensor_J3-R3 (--quant adapter:lut4rf, JSP_ACTQ=tensor)
+20:15 E2 J3-R3 per-tensor replay stopped at start (Anemll: W4A8 must be q/dq INT4 weights, not an INT8 palette; the uniform-INT4 form needs its own replay)
+20:20 E2 uniform INT4 GPTQ of the adapter MLPs -> /Volumes/SSD4TB/anemll-forge-research/jetspec_pp/adapter_int4hg (PALETTE=uniform ONLY=.mlp.)
+20:24 uniform INT4 GPTQ stopped by Anemll (confirm the W4A8 speed first)
+20:26 arm final_served4: start v8_server_dec8_qk.sh ()
+20:27:26 forge restored (pid 88551, v8_server_dec8_qk.sh, build v8_dec8): bench/final_served4 smoke shas 1681b92d273f64ad / 3b060108f4af10b0 identical to final_served3
+21:25 arm final_served5: start v8_server_dec8_qk.sh ()
+21:25:49 forge restored after T1/T3 (pid 15812, v8_server_dec8_qk.sh): bench/final_served5 smoke sha 693e3097d942e5a5 sha 1681b92d273f64ad sha 3b060108f4af10b0 
+22:29 arm u1_chain: start v8_server_dec8_qk.sh ()
+22:41 arm u1_chainlk: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+22:53 arm u1_tree8: start v8_server_tree.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8tx GM=/Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/w_dec8tx/manifest_best.json TREE=1 )
+23:05 arm u1_tree8lk: start v8_server_tree.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8tx GM=/Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/w_dec8tx/manifest_best.json TREE=1 NGRAM_DRAFT=6 )
+23:17 arm final_served6: start v8_server_dec8_qk.sh ()
+23:18:44 forge stopped for U2 probe
+23:23 arm final_served7: start v8_server_dec8_qk.sh ()
+23:24:25 forge restored after U2 (pid 68810): final_served7 sha 693e3097d942e5a5 sha 1681b92d273f64ad sha 3b060108f4af10b0 

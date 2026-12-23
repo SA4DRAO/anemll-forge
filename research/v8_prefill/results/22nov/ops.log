@@ -1,0 +1,63 @@
+23:00 arm dk_ch_a_b: start v8_server_dec8_qk.sh (TREE_SAMPLED=0 )
+23:22 arm dk_br_a_b: start v8_server_dec8_qk.sh ()
+23:43 arm dk_dk_a_b: start v8_server_dec8_qk.sh (TREE_POLICY=dink )
+00:04 arm dk_dk_b_b: start v8_server_dec8_qk.sh (TREE_POLICY=dink )
+00:25 arm dk_br_b_b: start v8_server_dec8_qk.sh ()
+00:46 arm dk_ch_b_b: start v8_server_dec8_qk.sh (TREE_SAMPLED=0 )
+01:08 arm served_after_dink: start v8_server_dec8_qk.sh ()
+01:11:28 NEXT item 2 (dink) done: fails long-session guardrail (-5.9% vs branched, both orders); restored pid 15402, smoke 29aef2ec ok; commit c0c67a2. Rung probe build started 01:10:50
+01:15:29 NEXT item 1 step A (rung probe) done: pays (48ks 0.50 of step, bit-exact, 117.9 ms projected vs 117.7 bar); HWX bonded [0,1] same after; scratch build cleaned
+02:40:47 step B STOPPED at the 15 GiB disk guard (11.2 GiB free); build killed; nothing deleted; waiting for Anemll
+04:51 OS upgraded to 27.3 26C5047e (reboot, forge down); recompile served v8_dec8tx for the new OS via journal_compile (forge.py compile), internal free 143 GiB
+05:11 arm served_after_os27_3: start v8_server_dec8_qk.sh ()
+05:13 served forge crashed on first prefill: GPU tables w_dec8tx point at 26C5035r HWX (gone after the update); regenerating GPU tables into /Volumes/SSD4TB/anemll-forge-research/w_dec8tx_os273 for the recompiled HWX
+05:14 GPU-table prep blocked: macOS 27.3 update recreated /Library/Caches/com.apple.aned without the anemll read ACL (drwx------ root); forge DOWN until Anemll re-grants it
+05:31 w_dec8tx GPU tables: regenerated for 26C5047e (1346 files byte-identical, manifests differ only in HWX path build dir); manifests swapped, old kept as manifest*.26C5035r.json
+05:31 arm served_after_os27_3: start v8_server_dec8_qk.sh ()
+05:31 arm served_after_os27_3: start v8_server_dec8_qk.sh ()
+05:32 served config restored on 26C5047e: forge pid 9505, smoke 29aef2ec9db18a3f MATCH (2k 36.25 tok/s)
+05:43 step B resumed on 26C5047e (201 GiB free; GPU-table step now prep_engine_par.py, 4 parts)
+07:05:58 forge pid 9505 killed 07:04:23 by its swap watchdog (swap 0 -> 2083 MB) under memory pressure from my 2-part GPU-table rerun; table rerun stopped; restoring forge
+07:05 arm served_after_os27_3: start v8_server_dec8_qk.sh ()
+07:08:04 GPU tables rerun 2: 1 part, prep_engine keeps one chunk's HWX in memory (lean check 80/80 identical), watchdog +512 MB (forge's is +1536)
+07:25:56 tables did not finish; A/B not started
+07:26:22 step B build done (8 HWX present); starting slice_ab.sh
+07:27 arm sl_kc_b: start v8_server_dec8_qk.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts GM=/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_w/manifest_best.json )
+07:33 arm sl_sv_a_b: start v8_server_dec8_qk.sh ()
+07:52 arm sl_s2_a_b: start v8_server_dec8_qk.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts GM=/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_w/manifest_best.json )
+08:10 arm sl_s2_b_b: start v8_server_dec8_qk.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts GM=/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_w/manifest_best.json )
+08:29 arm sl_sv_b_b: start v8_server_dec8_qk.sh ()
+08:48 arm served_after_slice: start v8_server_dec8_qk.sh ()
+08:49:11 slice_ab.sh exit 0
+08:49:47 step B A/B done: +1.92% pooled long session (+1.85 / +1.99 by order), 152/152 identical; build kept pending deploy decision; forge pid 14551 smoke MATCH
+09:18:57 deploy edit of v8_server_dec8_qk.sh reverted before any restart (Anemll: deploy decision still open); w_dec8ts copy removed; forge unchanged (v8_dec8tx)
+09:19:27 block 2 (4-entry set) ABBA started: slice_ab4.sh
+09:20 arm sl_kc2_b: start v8_server_dec8_qk.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts GM=/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_w/manifest_best.json )
+09:26 arm sl_sv_c_b: start v8_server_dec8_qk.sh ()
+09:45 arm sl_s4_a_b: start v8_server_dec8_qk.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts GM=/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_w/manifest_best.json )
+10:04 arm sl_s4_b_b: start v8_server_dec8_qk.sh (BUILD=/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts GM=/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_w/manifest_best.json )
+10:22 arm sl_sv_d_b: start v8_server_dec8_qk.sh ()
+10:42 arm served_after_slice4: start v8_server_dec8_qk.sh ()
+10:42:49 slice_ab4.sh exit 0
+10:43 block 2 done: 4-entry +3.40% pooled (a +2.21 / b +4.59; +2.49 without sv_d s7100 outlier), 152/152 identical, kc2 gate KL 0; restored, forge pid 45022, smoke MATCH; HWX 8/0 both tables x2
+11:14 arm served_slice4: start v8_server_dec8_qk.sh ()
+11:15 DEPLOYED (Anemll): 4-entry sliced entries served, v8_dec8ts + w_dec8ts (internal copy) + RUNG_SLICE=24,40,48,56 in v8_server_dec8_qk.sh; smoke MATCH, forge pid 50411; footprint +84 MB; rollback SERVED_SLICE=0
+12:02 arm served_after_wd1159: start v8_server_dec8_qk.sh ()
+11:59:10 forge (pid 50411, 4-entry served) killed by its own swap watchdog: swap 680 -> 2391 MB at the 64K entry switch (Pi prompt 35660, 93 requests since 11:14 launch); no other large process. 12:02 relaunched served (launcher default), smoke MATCH, forge pid 61133. Pace trial cancelled (never ran).
+12:12 arm mem_new_b: start v8_server_dec8_qk.sh ()
+12:15 arm served_after_mem: start v8_server_dec8_qk.sh ()
+13:22 arm mem_new_b: start v8_server_dec8_qk.sh ()
+13:23 arm served_after_abort: start v8_server_dec8_qk.sh ()
+13:24 arm mem_new_b_w2: start v8_server_dec8_qk.sh ()
+13:30 arm mem_old_b_w2: start v8_server_dec8_qk.sh ()
+13:35 arm served_pace_on_w2: start v8_server_dec8_qk.sh ()
+13:36 arm served_clean_w2: start v8_server_dec8_qk.sh ()
+13:49 arm served_final_w2: start v8_server_dec8_qk.sh ()
+13:50 window _w2 done: memory both builds (+1.06 GB KV at the 64K switch, swap flat), pacing (bursts 323 -> 6), clean smoke MATCH, GPU twin 8.6-11.7 ms at 8-64 rows, beside the verify +1.8-2.7%; served default restored, forge pid 3068
+17:46 arm memleak_old new_r1: start v8_server_dec8_qk.sh ()
+17:54 arm memleak_new_r1: start v8_server_dec8_qk.sh (V8_SRV_DYLIB=libgpu_v8_f8q_uw.dylib DEC_DYLIB=libdec_gpu_tree_uw.dylib )
+18:02 arm memleak_old_r2: start v8_server_dec8_qk.sh ()
+18:08 arm memleak_new_r2: start v8_server_dec8_qk.sh (V8_SRV_DYLIB=libgpu_v8_f8q_uw.dylib DEC_DYLIB=libdec_gpu_tree_uw.dylib )
+18:20 arm served_uw_1820: start v8_server_dec8_qk.sh (V8_SRV_DYLIB=libgpu_v8_f8q_uw.dylib DEC_DYLIB=libdec_gpu_tree_uw.dylib )
+18:21 forge restarted (Anemll: run fixed): served config + V8_SRV_DYLIB=libgpu_v8_f8q_uw.dylib DEC_DYLIB=libdec_gpu_tree_uw.dylib for this launch only (launcher default unchanged), pid 55450, smoke 29aef2ec9db18a3f MATCH, forge_watchdog 12288 MB armed
+18:58 HF V8-96K kit staged locally (no upload): coreai/m6-96k-dec8ts, gpu/w_dec8ts kit, code 8074de0, card + DEPLOY.md; forge pid 55450 untouched

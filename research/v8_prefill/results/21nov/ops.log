@@ -1,0 +1,97 @@
+02:33 serve tree8 (Anemll 21 Nov 02:30): forge 8765 restarted with v8_server_dec8_qk.sh = tree8 default, lookup off
+02:34 arm served_tree8_smoke1: start v8_server_dec8_qk.sh ()
+02:41 arm det_chain_fresh1: start v8_server_dec8_qk.sh ()
+02:43 arm served_tree8_smoke3: start v8_server_dec8_qk.sh ()
+02:45 serve_tree8.log's 'vs u1_tree8' column keyed rows by index only (repeats across categories): misreported code:1 as DIFFER; by (cat, index) smoke1 = u1_tree8 on both (README 21nov); driver fixed
+03:24 fresh-vs-used (Anemll 03:17): v8_server.py DRAFT_RING_SNAP (off default = unchanged; log / fix) for the drafter ring in the 'system' snapshot; test arms log / fix tree8 / fix chain, then served default restored
+03:24 arm ring_log_run1: start v8_server_dec8_qk.sh ()
+03:26 arm ring_fix_run1: start v8_server_dec8_qk.sh ()
+03:30 arm ring_fixc_run1: start v8_server_dec8_qk.sh ()
+03:31 arm ring_served_final: start v8_server_dec8_qk.sh ()
+03:34 fresh-vs-used done: cause = drafter ring restored by slot position only ('system'/'sysk'); fix arm used = fresh (tree8 9/9 on the 2K rung, chain smoke); served default restored (DRAFT_RING_SNAP off, pid 77853, smoke 29aef2ec9db18a3f)
+07:31 ringfix: launcher v8_server_dec8_qk.sh DRAFT_RING_SNAP=${DRAFT_RING_SNAP:-fix} (backup pre_ringfix.sh); restart + smoke + used 2K (Anemll 07:27)
+07:31 arm served_ringfix_smoke1: start v8_server_dec8_qk.sh ()
+07:37 ringfix: bench stopped (it interleaved with the user's Pi session and triggered StopIteration in v8_server.prefill: 'sysk' replaced before its key lookup)
+07:40 ringfix: StopIteration at v8_server.py:540 x3 (07:33:07 Pi, 07:35:32 Pi, 07:36:16 bench mbpp:0): best = 'sysk' (one
+  conversation's system), then _save_sysk replaces 'sysk' with the other conversation's 'system' before the key lookup.
+  Code from 9c18f06 (16 Nov), not DRAFT_RING_SNAP. Trigger: Pi and the bench (11-token system prompt) alternating.
+  smoke1 (not fresh: the user's 5953-token Pi request ran between warm-up and task 1): code:1 1681b92d = fresh; chat:2
+  e4b2451b != fresh a773ceab although both cold starts (tok/verify 2.69 vs 2.67): a second leftover after a long Pi
+  request, not explained yet. 9-prompt check stopped after 3 requests. Server log copy: ringfix_server_0731.log
+07:40 sysk fix: v8_server.py key before _save_sysk (backup v8_server.pre_sysk_fix.py); restart with v8_server_dec8_qk.sh (user: apply fix and restart)
+10:22 tree sampled: A/B start (user: run now); launcher TREE_SAMPLED=${TREE_SAMPLED:-1} (backup pre_treesampled.sh), tree_verify.py walk_sampled (backup pre_sampled.py), tree_bench --temp/--think/--seed
+10:22 arm chain_s_smoke: start v8_server_dec8_qk.sh (TREE_SAMPLED=0 )
+10:32 arm tree_s_smoke: start v8_server_dec8_qk.sh ()
+10:43 tree sampled: A/B done (+8.5% overall), served pid 61702; review prompt drafted (results/21nov/review/REVIEW_PROMPT.md)
+10:48 leftover: 9-prompt used-vs-fresh + chat:2 root cause (Anemll 10:45, Pi idle); v8_server.py COLD_SCRUB research switch (off by default; backup pre_coldscrub.py)
+10:49 arm lo_fresh_2k: start v8_server_dec8_qk.sh ()
+10:52 arm lo_scrub_fresh_2k: start v8_server_dec8_qk.sh ()
+10:55 arm lo_served_smoke: start v8_server_dec8_qk.sh ()
+10:57 leftover: done. used 2/9, control 1/9, COLD_SCRUB=kv 9/9 -> stale KV rows; served restart pid 73029 smoke 29aef2ec (no scrub)
+11:07 review fixes: restore atomic + empty ring, split mask order, cap history, partial-block solve (CPU checks pass); not deployed (forge pid 73029 unchanged)
+11:13 yolo: benches start (sampled A/B reversed seeds 3100/3200; lookup ABBA seed 4100); deploys review fixes (d5d9f2e)
+11:13 arm tree_s2_smoke: start v8_server_dec8_qk.sh ()
+11:22 arm chain_s2_smoke: start v8_server_dec8_qk.sh (TREE_SAMPLED=0 )
+11:32 arm lk_off1_g: start v8_server_dec8_qk.sh ()
+11:41 arm lk_on1_g: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+11:49 arm lk_on2_g: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+11:56 arm lk_off2_g: start v8_server_dec8_qk.sh ()
+12:14 yolo: benches done (sampled reversed +10.2%; lookup ABBA code +94.9% greedy / +26.0% sampled); width sweep start (forge down)
+12:45 arm served_after_widths: start v8_server_dec8_qk.sh ()
+12:51 yolo: done. width sweep (no width pays on greedy), inventory (7-node budget loses 30-34%), tau sweep (1.5 best); forge pid 24075 smoke 29aef2ec; report YOLO_REPORT.md
+13:00 M6 bot batch: fork-rank greedy offline done (-0.1..-0.5%); lookup chat/math ABBA + sampled tree log window start (Pi idle)
+13:01 arm lkc_off1_b: start v8_server_dec8_qk.sh ()
+13:02 arm lkc_on1_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+13:02 arm lkc_on2_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+13:03 arm lkc_off2_b: start v8_server_dec8_qk.sh ()
+13:04 arm tslog_b: start v8_server_dec8_qk.sh (TREE_LOG=/Volumes/SSD4TB/anemll-forge-research/treelog_s21 TREE_LOG_DIST=1 )
+13:09 arm served_after_lkc: start v8_server_dec8_qk.sh ()
+13:11 lookup chat/math: first run's ABBA failed (zsh --tasks not split; sampled tree log run OK, 30 files); rerun as lkc2
+13:12 arm lkc2_off1_b: start v8_server_dec8_qk.sh ()
+13:16 arm lkc2_on1_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+13:21 arm lkc2_on2_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+13:25 arm lkc2_off2_b: start v8_server_dec8_qk.sh ()
+13:29 arm served_after_lkc2: start v8_server_dec8_qk.sh ()
+13:32 M6 bot batch done: fork-aware ranking no gain (greedy -0.1..-0.5%, sampled -0.1%), tau 1.5 best sampled; lookup sampled chat/math +0.1% (math -3..-5%); forge pid 45775 served smoke 29aef2ec
+13:52 lookup gate batch: observe-mode logging window (NGRAM_DRAFT=6 LOOKUP_OBSERVE=1 TREE_LOG_DIST=1), then served restore
+13:53 arm lgo_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 TREE_LOG=/Volumes/SSD4TB/anemll-forge-research/treelog_lgo21 TREE_LOG_DIST=1 )
+14:09 arm served_after_lgo: start v8_server_dec8_qk.sh ()
+14:13 lookup gate: offline sim done (len16/24 remove the math loss; yield x1.25 best overall; combined tree only at m=7); LOOKUP_GATE (len/yield, default off) added; A/B start (off1, len16, yield, off2)
+14:14 arm lga_off1_b: start v8_server_dec8_qk.sh ()
+14:30 arm lga_len16_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+14:44 arm lga_yield_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+14:59 arm lga_off2_b: start v8_server_dec8_qk.sh ()
+15:15 arm served_after_lga: start v8_server_dec8_qk.sh ()
+15:17 lookup gate batch done: yield:1.25 keeps 97%/106% of code gain, math 0%/+0.5%, agent +10.9%/+4.6%; combined tree loses; forge pid 93698 served smoke 29aef2ec
+15:25 lookup gate: reverse-order A/B (off, yield, len16) + long agent session (off1, yield, off2; 19 turns 8.6K-55.5K) start
+15:26 arm lgr_off_b: start v8_server_dec8_qk.sh ()
+15:42 arm lgr_yield_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+15:57 arm lgr_len16_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+16:11 arm lgl_off1_b: start v8_server_dec8_qk.sh ()
+16:16 arm lgl_yield_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+16:21 arm lgl_off2_b: start v8_server_dec8_qk.sh ()
+16:26 arm served_after_lgr: start v8_server_dec8_qk.sh ()
+16:27 lookup gate reverse order holds; long agent +0.6% (8-32K -3..-4%, 32-57K +8%); forge pid 26797 served smoke 29aef2ec. Stale queue batch (items 4/7/9/10/11/12/13) not started: all done 19-20 Nov; asked for confirmation
+16:51 ctx lookup gate: LOOKUP_GATE=ctx:32768:48:1.25 (default off) added; ABBA A/B (off_a, ctx_a, ctx_b, off_b) start
+16:52 arm lcg_off_a_b: start v8_server_dec8_qk.sh ()
+17:11 arm lcg_ctx_a_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+17:30 arm lcg_ctx_b_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+17:50 arm lcg_off_b_b: start v8_server_dec8_qk.sh ()
+18:10 arm served_after_lcg: start v8_server_dec8_qk.sh ()
+18:15 ctx lookup gate A/B done: ctx:32768:48:1.25 code +60.6%/+18.0%, agent +0.1/+1.1%, long +2.8% (8-32K 0%), no cost on same-text requests; yield:1.25 larger total; served restored pid 74081 smoke 29aef2ec
+18:38 think lookup gate: LOOKUP_GATE=think:T:BASE (default off) added; offline sim done (think_gate/sim.log); live ABBA (off, ctx, think:24:yield:1.25; long session greedy + 3 seeds) queued behind the reviewer window
+18:59 arm tgl_off_a_b: start v8_server_dec8_qk.sh ()
+19:18 arm tgl_ctx_a_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+19:38 arm tgl_thk_a_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+19:56 arm tgl_thk_b_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+20:15 arm tgl_ctx_b_b: start v8_server_dec8_qk.sh (NGRAM_DRAFT=6 )
+20:34 arm tgl_off_b_b: start v8_server_dec8_qk.sh ()
+20:54 arm served_after_tgl: start v8_server_dec8_qk.sh ()
+20:59 think lookup gate live ABBA done (18:59-20:55): sampled long all ctx -1.5% / think:24:yield +1.6% (seeds -3.1/-4.5/+4.1 and -1.1/-1.0/+7.3, SE ~2.7%), same text -0.4% / -0.2%; greedy -0.6% / -1.6%; earlier single-seed ctx +2.8% not held; keep lookup off; served restored 20:55 pid 56175, smoke 29aef2ec
+21:21 evening batch (items 1-4) from records + tonight's logs, no runs: 1 GDN FP8 <=1.6% (no build); 2 WL3A8 skipped (closed 19 Nov s4); 3 drafter split <=2.0% per option, proposal only; 4 JetSpec++ x1.6-1.75 tok/verify vs tree8 but -13..-48% tok/s, ~6-8 days, stays parked
+22:06 item 1 handoff probe stopped: 2 of 3 runs stalled the ANE 100 s (Request cancelled), ANE recovered, no Pi traffic, probe build deleted; item 3 uses the 17 Nov 0.65 ms round trip
+22:06 arm dprof_b: start v8_server_dec8_qk.sh ()
+22:16 arm served_after_dprof: start v8_server_dec8_qk.sh ()
+22:17 item 2 DRAFT_PROF done: draft 13.3 ms/cycle = body 6.86 + head 4.41 + ctx 0.99 (ANE) + host 0.78 + 0.22 (CPU); restored pid 95936 smoke 29aef2ec. item 3 not written: best drafter placement change <=0.8%
+22:32 item 4 chunked fp16 GDN recurrence: parity ok (5e-4 rel, no drift over 256 calls) but best chunk-32 form 0.471 vs gdn_rec 0.288 ms/call alone (0.631 vs 0.337 under DRAM load): the ~4% at 8K does not hold (+4.7% slower if GPU-critical); dropped
+01:04:05 rung probe: first queue (b90flk32d) timed out after its 2 h idle wait (dink A/B ran past 2 h); requeued (b42hnexua)
