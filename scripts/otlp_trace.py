@@ -3,8 +3,16 @@
 Stdlib only. If OTEL_EXPORTER_OTLP_ENDPOINT is unset this is a complete no-op.
 A bounded queue and one background daemon thread POST batches to
 {endpoint}/v1/traces with headers from OTEL_EXPORTER_OTLP_HEADERS
-(comma-separated k=v). Drops on a full queue, swallows all errors, and logs
-at most one line per minute. Never blocks or raises into request handling.
+(comma-separated k=v). Never blocks or raises into request handling.
+
+Connection errors, 429 and 5xx are retried with backoff, for up to an hour per
+batch; new spans wait in the queue meanwhile. A full queue, any other 4xx or an
+expired retry drops spans, and the running total is logged. Spans still unsent
+when the process exits are lost.
+
+Delivery is at least once: if a response is lost after the collector stored the
+batch, the retry sends it again. Span ids are fixed when the span is created, so
+count distinct SpanId where duplicates matter.
 """
 import json
 import os
@@ -12,7 +20,7 @@ import queue
 import threading
 import time
 import uuid
-from http.client import HTTPConnection, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from urllib.parse import urlparse
 
 
@@ -24,7 +32,8 @@ class OTLPExporter:
     """Background OTLP/JSON span exporter."""
 
     def __init__(self, endpoint=None, headers=None, service_name="forge-qwen",
-                 queue_size=1024, batch_size=32, flush_interval=5.0, timeout=5.0):
+                 queue_size=1024, batch_size=32, flush_interval=5.0, timeout=5.0,
+                 retry_base=1.0, retry_max=60.0, retry_for=3600.0):
         self.endpoint = (endpoint or "").rstrip("/")
         if not self.endpoint:
             self._enabled = False
@@ -38,6 +47,12 @@ class OTLPExporter:
         self.timeout = max(0.1, float(timeout))
         self._queue = queue.Queue(maxsize=self.queue_size)
         self._headers = self._parse_headers(headers or "")
+        self.retry_base = max(0.01, float(retry_base))
+        self.retry_max = max(self.retry_base, float(retry_max))
+        self.retry_for = float(retry_for)
+        self.dropped = 0
+        self._dropped_logged = 0
+        self._drop_lock = threading.Lock()
         self._last_log = 0.0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="otlp-exporter", daemon=True)
@@ -55,14 +70,27 @@ class OTLPExporter:
                     out[k] = v.strip()
         return out
 
-    def _log(self, msg):
+    def _log(self, msg, force=False):
+        """Print at most one line a minute unless forced. True if printed."""
         now = time.time()
-        if now - self._last_log >= 60.0:
-            self._last_log = now
-            try:
-                print(f"[otlp] {msg}", flush=True)
-            except Exception:  # noqa: BLE001
-                pass
+        if not force and now - self._last_log < 60.0:
+            return False
+        self._last_log = now
+        try:
+            print(f"[otlp] {msg}", flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    def _drop(self, n):
+        with self._drop_lock:
+            self.dropped += n
+
+    def _report_drops(self):
+        """Worker thread only, so request threads never print."""
+        total = self.dropped
+        if total != self._dropped_logged and self._log(f"dropped {total} spans since start"):
+            self._dropped_logged = total
 
     def emit_span(self, name, attributes, start_ns, end_ns, kind=2):
         """Enqueue one span. Never blocks or raises."""
@@ -79,27 +107,31 @@ class OTLPExporter:
                 "attributes": [_attr(k, v) for k, v in attributes.items() if v is not None],
             }
             self._queue.put_nowait(span)
-        except Exception:  # noqa: BLE001  full queue or anything else: drop silently
-            pass
+        except Exception:  # noqa: BLE001  full queue or anything else: drop and count
+            self._drop(1)
 
     def _run(self):
         while not self._stop.is_set():
+            self._report_drops()
             try:
-                spans = []
-                first = self._queue.get(timeout=self.flush_interval)
-                spans.append(first)
-                while len(spans) < self.batch_size:
-                    try:
-                        spans.append(self._queue.get_nowait())
-                    except queue.Empty:
-                        break
-                self._flush(spans)
-            except Exception:  # noqa: BLE001
-                pass
+                spans = [self._queue.get(timeout=self.flush_interval)]
+            except queue.Empty:
+                continue
+            while len(spans) < self.batch_size:
+                try:
+                    spans.append(self._queue.get_nowait())
+                except queue.Empty:
+                    break
+            try:
+                sent = self._flush(spans)
+            except Exception as e:  # noqa: BLE001  a bug or bad config: keep the worker alive
+                self._log(f"export failed: {type(e).__name__}")
+                sent = False
+            if not sent:
+                self._drop(len(spans))
 
     def _flush(self, spans):
-        if not spans:
-            return
+        """Send one batch, retrying while the failure looks temporary. True if delivered."""
         body = json.dumps({
             "resourceSpans": [{
                 "resource": {"attributes": [
@@ -111,32 +143,42 @@ class OTLPExporter:
                 }],
             }]
         }).encode()
+        started = time.monotonic()
+        delay = self.retry_base
+        failures = 0
+        while True:
+            try:
+                status = self._post(body)
+                error = f"collector returned {status}"
+                retry = status == 429 or status >= 500
+            except (OSError, HTTPException) as e:
+                status, error, retry = None, f"export failed: {type(e).__name__}", True
+            if status is not None and status < 400:
+                if failures:
+                    self._log(f"export recovered after {failures} failed attempts", force=True)
+                return True
+            failures += 1
+            if not retry or time.monotonic() - started >= self.retry_for:
+                self._log(f"{error}, giving up on {len(spans)} spans")
+                return False
+            self._report_drops()  # first: the drop count matters more than the retry line
+            self._log(f"{error}, retrying")
+            if self._stop.wait(delay):
+                return False
+            delay = min(delay * 2, self.retry_max)
+
+    def _post(self, body):
         parsed = urlparse(self.endpoint)
-        host = parsed.hostname
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        path = parsed.path.rstrip("/") + "/v1/traces"
-        conn = None
+        cls = HTTPSConnection if parsed.scheme == "https" else HTTPConnection
+        conn = cls(parsed.hostname, parsed.port, timeout=self.timeout)
         try:
-            if parsed.scheme == "https":
-                conn = HTTPSConnection(host, port, timeout=self.timeout)
-                conn.request("POST", path, body=body, headers={**self._headers,
-                                                              "Content-Type": "application/json"})
-            else:
-                conn = HTTPConnection(host, port, timeout=self.timeout)
-                conn.request("POST", path, body=body, headers={**self._headers,
-                                                              "Content-Type": "application/json"})
+            conn.request("POST", parsed.path.rstrip("/") + "/v1/traces", body=body,
+                         headers={**self._headers, "Content-Type": "application/json"})
             resp = conn.getresponse()
             resp.read()
-            if resp.status >= 400:
-                self._log(f"collector returned {resp.status}")
-        except Exception:  # noqa: BLE001
-            self._log("export failed")
+            return resp.status
         finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:  # noqa: BLE001
-                    pass
+            conn.close()
 
     def stop(self):
         if self._thread is not None:
