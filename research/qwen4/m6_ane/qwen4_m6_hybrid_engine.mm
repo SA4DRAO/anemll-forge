@@ -26,6 +26,7 @@
 #include <list>
 #include <string>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <mutex>
 #include <vector>
 #import <Metal/Metal.h>
@@ -33,8 +34,8 @@
 // Q4H_PROFILE_SITES=1 records the GPU interval of every command buffer so
 // prefill can report how long the GPU was actually busy (the union), not
 // just the per-stage sums.
-static std::mutex g_q4h_cb_mu;
-static std::vector<std::pair<double, double>> g_q4h_cb_iv;
+static std::mutex &g_q4h_cb_mu = *new std::mutex();
+static std::vector<std::pair<double, double>> &g_q4h_cb_iv = *new std::vector<std::pair<double, double>>();
 static const bool g_q4h_cb_prof = getenv("Q4H_PROFILE_SITES") != nullptr;
 static inline id<MTLCommandBuffer> q4h_new_cb(id<MTLCommandQueue> queue) {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -556,6 +557,16 @@ struct q4h_engine {
     id<MTLComputePipelineState> pso_moe_group_gpu4    = nil;
     id<MTLComputePipelineState> pso_moe_group_gpu4_f16 = nil;
     id<MTLComputePipelineState> pso_moe_router_topk_group_gpu4_f16 = nil;
+    // v0.2.6 decode opt MoE PSOs (Q4H_DEC_MOE_REG=0 uses untouched v0.2.5 PSOs above)
+    id<MTLComputePipelineState> pso_moe_gu_t1_lowreg[32]           = {};
+    id<MTLComputePipelineState> pso_moe_gu_grp_lowreg[32]          = {};
+    id<MTLComputePipelineState> pso_moe_gu_grp_f16_lowreg[32]      = {};
+    id<MTLComputePipelineState> pso_moe_gu_grp_nr4_lowreg[32]      = {};
+    id<MTLComputePipelineState> pso_moe_down_grp_lowreg[32]        = {};
+    id<MTLComputePipelineState> pso_moe_down_grp_w64_lowreg[32]    = {};
+    id<MTLComputePipelineState> pso_moe_down_grp_w64_fp_lowreg[32] = {};
+    id<MTLComputePipelineState> pso_moe_router_topk_group_gpu4_bm_nof16 = nil;
+    id<MTLComputePipelineState> pso_moe_router_topk_group_gpu4_bm_f16   = nil;
     int                   scratch_cap_T               = Q4_MAX_T;
     void                 *slru_mem = nullptr;
     size_t                slru_bytes = 0;
@@ -580,6 +591,8 @@ struct q4h_engine {
     id<MTLCommandBuffer>  pending_moe_cb    = nil;
     bool                  all_experts_resident = false;
     bool                  mmap_direct_experts  = false;
+    double                experts_total_mib    = 0.0;
+    double                dense_total_mib      = 0.0;
     int                   kv_fmt               = Q4H_KV_FP16;
 
     // 96K Metal QSA Sparse Block-4 Attention state (10 trunk QSA + 1 MTP blk.40)
@@ -1613,6 +1626,23 @@ kernel void router_logits_vec_kernel(
         for (uint k = lane; k < 512; k += 32) a0 += dot(w4[k], x0[k]);
         a0 = simd_sum(a0);
         if (lane == 0) logits[e] = a0;
+    } else if (T <= 4) {
+        device const float4 *x0 = (device const float4 *)(cur_f32 + 0 * 2048);
+        device const float4 *x1 = (device const float4 *)(cur_f32 + min(1u, T - 1) * 2048);
+        device const float4 *x2 = (device const float4 *)(cur_f32 + min(2u, T - 1) * 2048);
+        device const float4 *x3 = (device const float4 *)(cur_f32 + min(3u, T - 1) * 2048);
+        float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+        for (uint k = lane; k < 512; k += 32) {
+            float4 wv = w4[k];
+            a0 += dot(wv, x0[k]); a1 += dot(wv, x1[k]); a2 += dot(wv, x2[k]); a3 += dot(wv, x3[k]);
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+        if (lane == 0) {
+            logits[0 * 256 + e] = a0;
+            if (T > 1) logits[1 * 256 + e] = a1;
+            if (T > 2) logits[2 * 256 + e] = a2;
+            if (T > 3) logits[3 * 256 + e] = a3;
+        }
     } else if (T <= 8) {
         device const float4 *x0 = (device const float4 *)(cur_f32 + 0 * 2048);
         device const float4 *x1 = (device const float4 *)(cur_f32 + min(1u, T - 1) * 2048);
@@ -1732,6 +1762,23 @@ kernel void router_logits_vec_f16_kernel(
         for (uint k = lane; k < 512; k += 32) a0 += dot(float4(w4[k]), x0[k]);
         a0 = simd_sum(a0);
         if (lane == 0) logits[e] = a0;
+    } else if (T <= 4) {
+        device const float4 *x0 = (device const float4 *)(cur_f32 + 0 * 2048);
+        device const float4 *x1 = (device const float4 *)(cur_f32 + min(1u, T - 1) * 2048);
+        device const float4 *x2 = (device const float4 *)(cur_f32 + min(2u, T - 1) * 2048);
+        device const float4 *x3 = (device const float4 *)(cur_f32 + min(3u, T - 1) * 2048);
+        float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+        for (uint k = lane; k < 512; k += 32) {
+            float4 wv = float4(w4[k]);
+            a0 += dot(wv, x0[k]); a1 += dot(wv, x1[k]); a2 += dot(wv, x2[k]); a3 += dot(wv, x3[k]);
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+        if (lane == 0) {
+            logits[0 * 256 + e] = a0;
+            if (T > 1) logits[1 * 256 + e] = a1;
+            if (T > 2) logits[2 * 256 + e] = a2;
+            if (T > 3) logits[3 * 256 + e] = a3;
+        }
     } else if (T <= 8) {
         device const float4 *x0 = (device const float4 *)(cur_f32 + 0 * 2048);
         device const float4 *x1 = (device const float4 *)(cur_f32 + min(1u, T - 1) * 2048);
@@ -2373,7 +2420,8 @@ struct extra_psos {
     id<MTLComputePipelineState> pso_router_nax = nil;
     id<MTLComputePipelineState> pso_router_topk = nil;
 };
-static std::unordered_map<const q4h_engine *, extra_psos> g_extra_psos;
+// Immortal heap map so __cxa_finalize_ranges during exit() never destroys Metal PSOs while a worker thread is mid-layer.
+static auto &g_extra_psos = *new std::unordered_map<const q4h_engine *, extra_psos>();
 
 static inline float fp16_to_f32(uint16_t h) {
     __fp16 f;
@@ -2573,6 +2621,7 @@ static std::atomic<int>      g_q4h_preload_total_layers{0};
 static std::atomic<uint64_t> g_q4h_preload_bytes_loaded{0};
 static std::atomic<uint64_t> g_q4h_preload_bytes_total{0};
 static std::atomic<bool>     g_q4h_init_cancel{false};
+static std::atomic<int>      g_q4h_init_kv_hint_mib{0};
 
 extern "C" void q4h_get_preload_progress(int *out_done_layers, int *out_total_layers, double *out_bytes_loaded, double *out_bytes_total) {
     if (out_done_layers)  *out_done_layers  = g_q4h_preload_done_layers.load(std::memory_order_relaxed);
@@ -2583,6 +2632,20 @@ extern "C" void q4h_get_preload_progress(int *out_done_layers, int *out_total_la
 
 extern "C" void q4h_set_init_cancel(bool cancel) {
     g_q4h_init_cancel.store(cancel, std::memory_order_release);
+}
+
+extern "C" void q4h_set_init_kv_hint_mib(int kv_mib) {
+    g_q4h_init_kv_hint_mib.store(kv_mib > 0 ? kv_mib : 0, std::memory_order_release);
+}
+
+extern "C" bool q4h_get_model_mem_info(const q4h_engine_t *eng, double *out_experts_mib, double *out_dense_mib,
+                                       bool *out_all_resident, bool *out_mmap_direct) {
+    if (!eng) return false;
+    if (out_experts_mib)  *out_experts_mib  = eng->experts_total_mib;
+    if (out_dense_mib)    *out_dense_mib    = eng->dense_total_mib;
+    if (out_all_resident) *out_all_resident = eng->all_experts_resident;
+    if (out_mmap_direct)  *out_mmap_direct  = eng->mmap_direct_experts;
+    return true;
 }
 
 q4h_engine_t *q4h_init(
@@ -2636,6 +2699,34 @@ q4h_engine_t *q4h_init(
     eng->mtp_path  = (use_sep_mtp && mtp_env) ? mtp_env : "";
     eng->gguf_tensors = std::move(gmap);
     eng->mtp_tensors  = std::move(mmap_mtp);
+    // The file may be one the user chose (Q4H_MODEL_GGUF). Refuse what the engine cannot read: a missing tensor
+    // would throw below, and token embeddings are read as BF16 rows whatever the file says.
+    {
+        auto has = [](const auto &tensors, const std::string &name, std::vector<int64_t> dims) {
+            auto it = tensors.find(name);
+            if (it != tensors.end() && it->second.dims.size() >= dims.size() &&
+                std::equal(dims.begin(), dims.end(), it->second.dims.begin())) return true;
+            fprintf(stderr, "[q4h] FATAL: not a Qwen4-35B-A3B target GGUF: %s is missing or has another shape\n", name.c_str());
+            return false;
+        };
+        bool ok = has(eng->gguf_tensors, "token_embd.weight", {Q4_D});
+        for (int il = 0; ok && il < Q4_N_LAYER; il++) {
+            const auto &tensors = (il == 40 && use_sep_mtp) ? eng->mtp_tensors : eng->gguf_tensors;
+            const std::string p = "blk." + std::to_string(il) + ".ffn_";
+            ok = has(tensors, p + "gate_exps.weight", {Q4_D, Q4_FF, Q4_N_EXP}) &&
+                 has(tensors, p + "up_exps.weight",   {Q4_D, Q4_FF, Q4_N_EXP}) &&
+                 has(tensors, p + "down_exps.weight", {Q4_FF, Q4_D, Q4_N_EXP});
+        }
+        if (ok && eng->gguf_tensors.at("token_embd.weight").type != Q4_TYPE_BF16) {
+            fprintf(stderr, "[q4h] FATAL: token_embd.weight has GGUF type %u; this engine reads only BF16 (type 30)\n",
+                    eng->gguf_tensors.at("token_embd.weight").type);
+            ok = false;
+        }
+        if (!ok) {
+            q4h_free(eng);
+            return nullptr;
+        }
+    }
     eng->tok_embd_info = eng->gguf_tensors.at("token_embd.weight");
     eng->ple_embd_info = pmap.at("per_layer_token_embd.weight");
     for (int il = 0; il < Q4_N_LAYER; il++) {
@@ -2686,7 +2777,13 @@ q4h_engine_t *q4h_init(
         struct stat cst{}, cjst{};
         bool have_compact = (::stat(c_bin.c_str(), &cst) == 0 && cst.st_size > 200LL * 1024 * 1024 &&
                              ::stat(c_json.c_str(), &cjst) == 0 && cjst.st_size > 1000);
-        if (!have_compact) {
+        const char *ncm_env = getenv("Q4H_NO_CACHE_MUTATIONS");
+        const bool no_cache_mut = (ncm_env && atoi(ncm_env) != 0);
+        if (!have_compact && no_cache_mut) {
+            printf("[ANEMLL-FORGE Qwen4] Q4H_NO_CACHE_MUTATIONS=1: skipping on-disk %s build (using read-only small_weights.bin)\n",
+                   c_bin.c_str());
+            fflush(stdout);
+        } else if (!have_compact) {
             double tb0 = CFAbsoluteTimeGetCurrent();
             NSData *orig_jd = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:manifest_json_path]];
             NSDictionary *orig_dict = orig_jd ? [NSJSONSerialization JSONObjectWithData:orig_jd options:0 error:nil] : nil;
@@ -3105,6 +3202,9 @@ q4h_engine_t *q4h_init(
         struct moe_type_entry { uint32_t tp; const char *tag; };
         const moe_type_entry entries[] = {
             { Q4_TYPE_Q4_K,    "q4_K"    },
+            { Q4_TYPE_IQ4_XS,  "iq4_xs"  },
+            { Q4_TYPE_Q3_K,    "q3_K"    },
+            { Q4_TYPE_Q2_K,    "q2_K"    },
             { Q4_TYPE_IQ2_XXS, "iq2_xxs" },
             { Q4_TYPE_IQ2_XS,  "iq2_xs"  },
             { Q4_TYPE_IQ2_S,   "iq2_s"   },
@@ -3126,6 +3226,12 @@ q4h_engine_t *q4h_init(
         }
         if (id<MTLFunction> fn_rtg4f = [moe_lib newFunctionWithName:@"moe_router_topk_group_gpu4_f16"]) {
             eng->pso_moe_router_topk_group_gpu4_f16 = [eng->dev newComputePipelineStateWithFunction:fn_rtg4f error:nil];
+        }
+        if (id<MTLFunction> fn_rtgbm0 = [moe_lib newFunctionWithName:@"moe_router_topk_group_gpu4_bm_nof16"]) {
+            eng->pso_moe_router_topk_group_gpu4_bm_nof16 = [eng->dev newComputePipelineStateWithFunction:fn_rtgbm0 error:nil];
+        }
+        if (id<MTLFunction> fn_rtgbm1 = [moe_lib newFunctionWithName:@"moe_router_topk_group_gpu4_bm_f16"]) {
+            eng->pso_moe_router_topk_group_gpu4_bm_f16 = [eng->dev newComputePipelineStateWithFunction:fn_rtgbm1 error:nil];
         }
         const char *pack = getenv("Q4H_MOE_PACKED");
         if (eng->has_nax && (pack ? atoi(pack) != 0 : true)) {   // macOS NAX too: 4K resident prefill MoE 360 -> 264 ms on the M5 Max
@@ -3172,6 +3278,18 @@ q4h_engine_t *q4h_init(
                 eng->pso_moe_down_grp_w64[e.tp] = [eng->dev newComputePipelineStateWithFunction:fn_w64 error:nil];
             if (id<MTLFunction> fn_w64fp = [moe_lib newFunctionWithName:n_down_grp_w64_fp])
                 eng->pso_moe_down_grp_w64_fp[e.tp] = [eng->dev newComputePipelineStateWithFunction:fn_w64fp error:nil];
+            auto mk_moe_lr = [&](const char *fmt) -> id<MTLComputePipelineState> {
+                NSString *nm = [NSString stringWithFormat:[NSString stringWithUTF8String:fmt], e.tag];
+                id<MTLFunction> fn = [moe_lib newFunctionWithName:nm];
+                return fn ? [eng->dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+            };
+            eng->pso_moe_gu_t1_lowreg[e.tp]           = mk_moe_lr("moe_gu_t1_lowreg_%s");
+            eng->pso_moe_gu_grp_lowreg[e.tp]          = mk_moe_lr("moe_gu_grp_lowreg_%s");
+            eng->pso_moe_gu_grp_f16_lowreg[e.tp]      = mk_moe_lr("moe_gu_grp_f16_lowreg_%s");
+            eng->pso_moe_gu_grp_nr4_lowreg[e.tp]      = mk_moe_lr("moe_gu_grp_nr4_lowreg_%s");
+            eng->pso_moe_down_grp_lowreg[e.tp]        = mk_moe_lr("moe_down_grp_lowreg_%s");
+            eng->pso_moe_down_grp_w64_lowreg[e.tp]    = mk_moe_lr("moe_down_grp_w64_lowreg_%s");
+            eng->pso_moe_down_grp_w64_fp_lowreg[e.tp] = mk_moe_lr("moe_down_grp_w64_fp_lowreg_%s");
             eng->pso_moe_down_grp8[e.tp] = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down_grp8] error:&err];
             if (id<MTLFunction> fn_d8w64 = [moe_lib newFunctionWithName:n_down_grp8_w64])
                 eng->pso_moe_down_grp8_w64[e.tp] = [eng->dev newComputePipelineStateWithFunction:fn_d8w64 error:nil];
@@ -3221,9 +3339,121 @@ q4h_engine_t *q4h_init(
         L.slot_bytes    = (L.slot_bytes + 255ULL) & ~255ULL;
         sum_1slot_all40 += L.slot_bytes;
     }
-    int slots_per_layer = (moe_cache_mib <= 0)
+    const size_t experts_bytes = (size_t)Q4_N_EXP * sum_1slot_all40;
+    size_t dense_bytes = 0;
+    for (const auto &kv : eng->gguf_tensors) {
+        const std::string &name = kv.first;
+        const auto &ti = kv.second;
+        if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
+        if (name.rfind("blk.40.", 0) == 0) continue;
+        if (name.size() > 12 && name.compare(name.size() - 12, 12, "_exps.weight") == 0) continue;
+        if (name != "output.weight" && name.rfind("blk.", 0) != 0) continue;
+        if (ti.dims.empty()) continue;
+        uint32_t K = (uint32_t)ti.dims[0];
+        size_t N = 1;
+        for (size_t d = 1; d < ti.dims.size(); d++) N *= (size_t)ti.dims[d];
+        dense_bytes += q4_row_size(ti.type, K) * N;
+    }
+    eng->experts_total_mib = (double)experts_bytes / (1024.0 * 1024.0);
+    eng->dense_total_mib   = (double)dense_bytes   / (1024.0 * 1024.0);
+
+    int effective_cache_mib = moe_cache_mib;
+    int slots_per_layer = (effective_cache_mib <= 0)
         ? Q4_N_EXP
-        : std::max(32, std::min(Q4_N_EXP, (int)((size_t)moe_cache_mib * 1024ULL * 1024ULL / sum_1slot_all40)));
+        : std::max(32, std::min(Q4_N_EXP, (int)((size_t)effective_cache_mib * 1024ULL * 1024ULL / sum_1slot_all40)));
+#if !TARGET_OS_IPHONE
+    bool can_mmap_direct = (getenv("Q4H_MAC_PRELOAD_COPY") == nullptr);
+    int spread_layer = -1;
+    if (can_mmap_direct) {
+        for (int il = 0; il < Q4_N_LAYER; il++) {
+            const auto &L = eng->layers[il];
+            if (!L.gate_exp_bytes || L.gate_exp_bytes != L.up_exp_bytes ||
+                L.gate_type != L.up_type || !L.down_exp_bytes) {
+                can_mmap_direct = false;
+                break;
+            }
+            // One Metal view spans the three arrays of a layer. If the file stores them far apart, the views
+            // overlap and add up to many times the file, which the GPU cannot hold: copy the experts instead.
+            const uint64_t first = std::min({L.gate_off, L.up_off, L.down_off});
+            const uint64_t last  = std::max({L.gate_off + (uint64_t)Q4_N_EXP * L.gate_exp_bytes,
+                                             L.up_off   + (uint64_t)Q4_N_EXP * L.up_exp_bytes,
+                                             L.down_off + (uint64_t)Q4_N_EXP * L.down_exp_bytes});
+            if (last - first > 2ULL * Q4_N_EXP * (L.gate_exp_bytes + L.up_exp_bytes + L.down_exp_bytes)) {
+                spread_layer = il;
+                can_mmap_direct = false;
+                break;
+            }
+        }
+    }
+    // Dynamic macOS resident / streaming budget calculation (handles larger custom GGUFs such as Q4_K-Routed-BF16
+    // alongside IQ2_S without hardcoding 10240 MiB or a 4x RAM floor):
+    //   - Contiguous zero-copy (can_mmap_direct): weights live in OS UBC with 0 MB duplicate copy, so promote to
+    //     all-256 resident whenever experts + dense + base (~1 GiB) + KV fits inside Metal recommendedMaxWorkingSetSize
+    //     (leaving >=1.25 GiB scratch headroom) and physical RAM (leaving >=6 GiB for macOS/apps).
+    //   - Scattered layout (!can_mmap_direct): copying experts to anonymous RAM doubles peak memory, so require
+    //     2*experts + dense + base + KV + 8 GiB <= physical RAM.
+    //   - Streaming fallback: clamp anonymous SLRU budget if dense + KV would otherwise push over safe working set.
+    {
+        uint64_t memsize = 0; size_t msz = sizeof(memsize);
+        const bool have_mem = (sysctlbyname("hw.memsize", &memsize, &msz, nullptr, 0) == 0 && memsize > 0);
+        const uint64_t rec_ws = eng->dev ? (uint64_t)eng->dev.recommendedMaxWorkingSetSize : 0ULL;
+        const int kv_hint_mib = g_q4h_init_kv_hint_mib.load(std::memory_order_acquire);
+        const size_t kv_bytes = (size_t)(kv_hint_mib > 0 ? kv_hint_mib : 1073) * 1024ULL * 1024ULL;
+        const size_t fixed_base_bytes = 1024ULL * 1024ULL * 1024ULL; // MTP (432 MiB) + small_weights (490 MiB) + GDN (88 MiB)
+        const size_t metal_headroom   = 1280ULL * 1024ULL * 1024ULL; // 1.25 GiB Metal scratch/activation headroom
+        // Measured on 32 GiB desktop macOS: kernel wired (~2.8 GiB) + compressed/active apps (~8.6 GiB) ~= 11.4 GiB.
+        // Simultaneously wiring > (memsize - 12 GiB) of 41-layer mmap views in IOGPUCommandQueueSubmitCommandBuffers
+        // evicts UBC pages mid-submit and thrashes synchronous disk faults. Keeps 32 GiB Macs safely <= 20 GiB
+        // (IQ2_S / IQ3_S resident) while unlocking 48/64/128/256 GiB Macs for 100% resident Q4_K.
+        const size_t os_headroom      = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+        const size_t total_ws         = experts_bytes + dense_bytes + fixed_base_bytes + kv_bytes;
+
+        if (effective_cache_mib >= 10240 && slots_per_layer < Q4_N_EXP && have_mem) {
+            const bool fits_ws = (rec_ws == 0) || (total_ws + metal_headroom <= rec_ws);
+            bool promote = false;
+            if (can_mmap_direct) {
+                const bool fits_ram = (total_ws + os_headroom <= memsize);
+                promote = fits_ws && fits_ram;
+            } else {
+                const size_t copy_need = 2ULL * experts_bytes + dense_bytes + fixed_base_bytes + kv_bytes +
+                                         (8ULL * 1024ULL * 1024ULL * 1024ULL);
+                promote = fits_ws && (copy_need <= memsize);
+            }
+            const double gi = 1024.0 * 1024.0 * 1024.0;
+            if (promote) {
+                slots_per_layer = Q4_N_EXP;
+                printf("[ANEMLL-FORGE Qwen4 M6] Resident budget: experts=%.2f + dense=%.2f + base=%.2f + kv=%.2f = %.2f GiB "
+                       "(recWS=%.2f, phys=%.1f, contig=%d) -> RESIDENT %s\n",
+                       experts_bytes / gi, dense_bytes / gi, fixed_base_bytes / gi, kv_bytes / gi, total_ws / gi,
+                       rec_ws / gi, memsize / gi, (int)can_mmap_direct,
+                       can_mmap_direct ? "mmap_direct" : "ram_copy");
+            } else {
+                printf("[ANEMLL-FORGE Qwen4 M6] Resident budget: experts=%.2f + dense=%.2f + base=%.2f + kv=%.2f = %.2f GiB "
+                       "(recWS=%.2f, phys=%.1f, contig=%d) -> ClassLRU streaming%s\n",
+                       experts_bytes / gi, dense_bytes / gi, fixed_base_bytes / gi, kv_bytes / gi, total_ws / gi,
+                       rec_ws / gi, memsize / gi, (int)can_mmap_direct,
+                       (can_mmap_direct && kv_hint_mib > 1100) ? " (switch to KV8 or shorter ctx for resident)" : "");
+            }
+            fflush(stdout);
+        }
+
+        if (effective_cache_mib > 0 && slots_per_layer < Q4_N_EXP && have_mem) {
+            size_t safe_total = (memsize > os_headroom) ? (size_t)(memsize - os_headroom) : 0;
+            if (rec_ws > metal_headroom) safe_total = std::min(safe_total, (size_t)(rec_ws - metal_headroom));
+            const size_t non_slru = dense_bytes + fixed_base_bytes + kv_bytes;
+            if (safe_total > non_slru) {
+                const int max_slru_mib = std::max(1280, (int)((safe_total - non_slru) / (1024ULL * 1024ULL)));
+                if (effective_cache_mib > max_slru_mib) {
+                    printf("[ANEMLL-FORGE Qwen4 M6] Clamping streaming SLRU %d -> %d MiB (dense=%.1f MiB + kv=%zu MiB)\n",
+                           effective_cache_mib, max_slru_mib, eng->dense_total_mib, kv_bytes / (1024ULL * 1024ULL));
+                    fflush(stdout);
+                    effective_cache_mib = max_slru_mib;
+                    slots_per_layer = std::max(32, std::min(Q4_N_EXP, (int)((size_t)effective_cache_mib * 1024ULL * 1024ULL / sum_1slot_all40)));
+                }
+            }
+        }
+    }
+#endif
     eng->slru_slots_per_layer = slots_per_layer;
 
     // Empirical Zipf water-filling per-layer slot weights (from 9-bucket 1024-tok iPhone-A20-Pro sweep; mean=1.000).
@@ -3238,7 +3468,7 @@ q4h_engine_t *q4h_init(
     if (slots_per_layer == Q4_N_EXP) {
         for (int il = 0; il < 40; il++) layer_slots[il] = Q4_N_EXP;
     } else {
-        const size_t budget_bytes = (size_t)moe_cache_mib * 1024ULL * 1024ULL;
+        const size_t budget_bytes = (size_t)effective_cache_mib * 1024ULL * 1024ULL;
         const char *verify = getenv("Q4H_VERIFY_ROWS");
         const int floor_slots = q4h_slot_floor(verify ? atoi(verify) : 0, budget_bytes, sum_1slot_all40);
         if (floor_slots > 32)
@@ -3296,15 +3526,10 @@ q4h_engine_t *q4h_init(
     // (~26% wired), causing 8.5 s/cyc GPU page-fault stalls (0.62 t/s vs 68 t/s with ClassLRU).
     bool use_mmap_direct = false;
 #if !TARGET_OS_IPHONE
-    if (slots_per_layer == Q4_N_EXP && getenv("Q4H_MAC_PRELOAD_COPY") == nullptr) {
-        use_mmap_direct = true;
-        for (int il = 0; il < Q4_N_LAYER; il++) {
-            const auto &L = eng->layers[il];
-            if (!L.gate_exp_bytes || L.gate_exp_bytes != L.up_exp_bytes ||
-                L.gate_type != L.up_type || !L.down_exp_bytes) {
-                use_mmap_direct = false;
-                break;
-            }
+    if (slots_per_layer == Q4_N_EXP) {
+        use_mmap_direct = can_mmap_direct;
+        if (!use_mmap_direct && spread_layer >= 0) {
+            printf("[ANEMLL-FORGE Qwen4 M6] experts of layer %d are spread over the file: copying all experts to RAM\n", spread_layer);
         }
     }
 #endif
@@ -7499,6 +7724,7 @@ void q4h_qsa_append_kv_only_stream(
 
 } // extern "C"
 
+#include "v026_context_copy.inc.mm"
 #include "q4_metal4_full.inc.mm"
 #include "q4_ane_prefill.inc.mm"
 
@@ -7567,7 +7793,8 @@ struct q4h_gpu_head_state {
     id<MTLComputePipelineState> pso_combine_f32  = nil;
     id<MTLComputePipelineState> pso_gdn_commit   = nil;
 };
-static std::unordered_map<q4h_engine_t *, q4h_gpu_head_state> g_gpu_head;
+// Immortal heap map so __cxa_finalize_ranges during exit() never tears down GPU head Metal objects mid-inference.
+static auto &g_gpu_head = *new std::unordered_map<q4h_engine_t *, q4h_gpu_head_state>();
 } // namespace
 
 static void gpu_head_free_for(q4h_engine_t *eng) {

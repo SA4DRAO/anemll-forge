@@ -8,22 +8,40 @@
 # copy-pasteable SUMMARY.md report.
 #
 # Usage:
-#   ./research/qwen4/profile_mac_gpu.sh [options]
+#   ./research/qwen4/profile_mac_gpu.sh --build [options]
+#   ./research/qwen4/profile_mac_gpu.sh --app <path> --verified-commit <sha> --verified-sha256 <hex> [options]
 #
 # Options:
-#   --app <path>       Path to AnemllForgeMac binary or .app bundle
-#                      (auto-detects /Applications/AnemllForgeMac.app and ~/Applications/AnemllForgeMac.app)
-#   --build            Build Release AnemllForgeMac from this checkout before running
+#   --app <path>            Path to verified AnemllForgeMac binary or .app bundle (NO /Applications fallback;
+#                           REQUIRES matching build_meta.json bin_sha256, embedded Info.plist
+#                           AnemllBuildCommit + AnemllBuildBinSHA256, or --verified-commit + --verified-sha256)
+#   --verified-commit <sha> Explicit commit SHA attestation (must match HEAD and bind to actual binary)
+#   --verified-sha256 <hex> Actual executable SHA-256 attestation binding --app to the exact binary bytes
+#   --allow-dirty-app       Allow --build or --app even if app/engine sources have uncommitted changes
+#   --weights-dir <d>       Model weights directory (sets ANEMLL_FORGE_DATA_DIR; auto-detects sandboxed custom dir)
+#   --build                 Build Release AnemllForgeMac from this checkout before running
+#
+# Cache safety: passes -no_cache_mutations and Q4H_SKIP_BOOT_CACHE_VERIFY=1 on every launch
+# (including --powermetrics), fails closed before launch if the binary lacks [NO_CACHE_MUTATIONS],
+# and requires [NO_CACHE_MUTATIONS] enabled=1 in every launch log.
+# IMPORTANT: Opening the built AnemllForgeMac.app normally (without -no_cache_mutations) runs
+# WITHOUT this guard and shares the real bundle ID (com.anemll.forge). Framework/OS-managed
+# writes (e.g., MTLCompilerService Metal shader caches, AppKit/Foundation state, OS page cache)
+# remain outside app control.
 #   --out <dir>        Output directory (default: ./forge_profile_<chip>_<timestamp>)
 #   --cool <sec>       Cooldown seconds between benchmark runs (default: 45; use 0 for quick smoke)
 #   --quick            Fast ~2 min profile (c11 + prefill4k/16k + GPU stage profiles; skips 64K & prose/tetris)
+#   --release          Standardized Release Speed Card mode: clean, uninstrumented default-settings
+#                      decode (c11/tetris/prose/math) + prefill (4K/16K/32K/64K, FP16 & KV8) + PASSKEY
+#                      + copy-pasteable RELEASE_CARD.md table (skips Phase 3 kernel profiling)
 #   --no-64k           Skip 64K prefill tests (for 32 GB Macs or faster runs)
-#   --kv-only <fmt>    Only run "fp16" or "kv8" in Phase 1/2 (default: both)
-#   --mtp <n>          Primary MTP draft depth (default: 7)
+#   --kv-only <fmt>    Only run "fp16" or "kv8" in Phase 1/2 (default: both on >=24 GB; kv8 on <=16 GB)
+#   --moe-cache <MiB>  Override MoE expert cache budget in MiB (default: 24000 >=48GB, 16000 24-32GB, 6144 16GB, 1792 8GB)
+#   --mtp <n>          Primary MTP draft depth (default: 7 on >=24 GB; 5 on <=16 GB)
 #   --qsa-rep          Also run 64K QSA repeat micro-profile (Q4H_QSA_REP=1/2/4)
 #   --ultra-ab         Append Phase 4: M5 Ultra deep A/B & hardware microbench suite
-#                      (standalone barrier/handoff/BW microbench, Q4H_DENSE_NSG=4/8/16,
-#                       Q4H_HC_VROW=0, MTP margins 1.4/2.8, SPLIT_COMMIT=0/1 GPU gap trace,
+#                      (standalone barrier/handoff/BW microbench, Q4H_DENSE_NSG 4 or 8, Q4H_M6_LAYOUT=1,
+#                       Q4H_VROW=0, old or new MTP margins, SPLIT_COMMIT=0/1 GPU gap trace,
 #                       INT8 experts & 4224 vs 8192 chunk cap A/B)
 #   --ultra-ab-only    Run ONLY Phase 4 (skips Phases 1-3; fast targeted retest)
 #   --ab-rounds <n>    Alternating rounds for Phase 4 decode A/B (default: 3)
@@ -40,13 +58,21 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 APP_BIN=""
+VERIFIED_COMMIT=""
+VERIFIED_SHA256=""
+ALLOW_DIRTY_APP=0
+WEIGHTS_DIR="${ANEMLL_FORGE_DATA_DIR:-}"
 DO_BUILD=0
 OUT_DIR=""
 COOL_SEC=45
 QUICK=0
+RELEASE_MODE=0
 SKIP_64K=0
+SKIP_32K=0
+SKIP_16K=0
 KV_ONLY=""
-MTP_DEPTH=7
+MOE_CACHE_OVERRIDE=""
+MTP_DEPTH=""
 DO_QSA_REP=0
 DO_ULTRA_AB=0
 ULTRA_AB_ONLY=0
@@ -56,19 +82,25 @@ DO_SUBMIT=0
 DRY_RUN=0
 
 usage() {
-    sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
+    awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"
     exit 0
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --app)           APP_BIN="$2"; shift 2 ;;
+        --app)             APP_BIN="$2"; shift 2 ;;
+        --verified-commit) VERIFIED_COMMIT="$2"; shift 2 ;;
+        --verified-sha256) VERIFIED_SHA256="$2"; shift 2 ;;
+        --allow-dirty-app) ALLOW_DIRTY_APP=1; shift ;;
+        --weights-dir)     WEIGHTS_DIR="$2"; shift 2 ;;
         --build)         DO_BUILD=1; shift ;;
         --out)           OUT_DIR="$2"; shift 2 ;;
         --cool)          COOL_SEC="$2"; shift 2 ;;
         --quick)         QUICK=1; COOL_SEC=10; SKIP_64K=1; shift ;;
+        --release)       RELEASE_MODE=1; shift ;;
         --no-64k)        SKIP_64K=1; shift ;;
         --kv-only)       KV_ONLY="$2"; shift 2 ;;
+        --moe-cache)     MOE_CACHE_OVERRIDE="$2"; shift 2 ;;
         --mtp)           MTP_DEPTH="$2"; shift 2 ;;
         --qsa-rep)       DO_QSA_REP=1; shift ;;
         --ultra-ab)      DO_ULTRA_AB=1; shift ;;
@@ -97,8 +129,10 @@ OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo '?')"
 GPU_INFO="$(system_profiler SPDisplaysDataType 2>/dev/null | awk -F': ' '/Chipset Model:|Total Number of Cores:|Metal Support:/ {gsub(/^[ \t]+/, "", $1); printf "%s=%s | ", $1, $2}' | sed 's/ | $//')"
 POWER_INFO="$(pmset -g 2>/dev/null | awk '/lowpowermode|powermode|AC Power|Battery Power/ {gsub(/^[ \t]+/, ""); printf "%s; ", $0}' | sed 's/; $//')"
 GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
+GIT_FULL_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo 'unknown')"
 GIT_BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'unknown')"
 GIT_DIRTY="$( (git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true) | wc -l | tr -d ' ')"
+APP_SRC_DIRTY="$( (git -C "$REPO_ROOT" status --porcelain -- research/qwen4/ios_qwen4_verify research/qwen4/m6_ane 2>/dev/null || true) | wc -l | tr -d ' ')"
 
 # Global ANE compile mode hygiene (even though -ane_layers 0 runs GPU-only)
 if [[ "$CHIP_BRAND" == *"M6"* ]] || [[ "$CHIP_BRAND" == *"M7"* ]]; then
@@ -107,12 +141,37 @@ elif [[ "$CHIP_BRAND" == *"M5"* ]] || [[ "$CHIP_BRAND" == *"M4"* ]]; then
     export MPSGRAPH_ANE_BONDED_COMPILE_MODE=1
 fi
 
-# Resident MoE cache budget: >=48 GB Macs hold all 40 layers (~20.5 GB) resident
+# Tiered RAM budget:
+#   >=48 GB : 24000 MiB resident mmap, FP16+KV8, MTP7, up to 64K
+#   24-32 GB: 16000 MiB resident mmap, FP16+KV8, MTP7, up to 32K (skip 64K)
+#   16 GB   :  6144 MiB ClassLRU streaming, KV8, MTP5, up to 16K (skip 32K/64K)
+#    8 GB   :  1792 MiB ClassLRU streaming, KV8, MTP5, 4K (skip 16K/32K/64K)
 if (( RAM_GB >= 48 )); then
     MOE_CACHE_MIB=24000
-else
+    DEFAULT_MTP=7
+elif (( RAM_GB >= 24 )); then
     MOE_CACHE_MIB=16000
     SKIP_64K=1
+    DEFAULT_MTP=7
+elif (( RAM_GB >= 12 )); then
+    MOE_CACHE_MIB=6144
+    SKIP_64K=1
+    SKIP_32K=1
+    DEFAULT_MTP=5
+    if [[ -z "$KV_ONLY" ]]; then KV_ONLY="kv8"; fi
+else
+    MOE_CACHE_MIB=1792
+    SKIP_64K=1
+    SKIP_32K=1
+    SKIP_16K=1
+    DEFAULT_MTP=5
+    if [[ -z "$KV_ONLY" ]]; then KV_ONLY="kv8"; fi
+fi
+if [[ -n "$MOE_CACHE_OVERRIDE" ]]; then
+    MOE_CACHE_MIB="$MOE_CACHE_OVERRIDE"
+fi
+if [[ -z "$MTP_DEPTH" ]]; then
+    MTP_DEPTH="$DEFAULT_MTP"
 fi
 
 CHIP_SLUG="$(echo "$CHIP_BRAND" | tr '[:upper:]' '[:lower:]' | sed 's/apple //; s/[^a-z0-9]/_/g; s/__*/_/g; s/^_//; s/_$//')"
@@ -123,7 +182,56 @@ fi
 mkdir -p "$OUT_DIR"
 
 # ---------------------------------------------------------------------------
-# 2. Locate or build AnemllForgeMac binary
+# 1b. Weights directory auto-detection (unsandboxed --build vs sandboxed app)
+# ---------------------------------------------------------------------------
+has_qwen4_weights() {
+    local d="$1"
+    [[ -n "$d" && -d "$d" && -f "$d/small_weights.bin" ]]
+}
+
+if [[ -z "$WEIGHTS_DIR" ]]; then
+    # Check standard unsandboxed locations first, then fall back to the App Sandbox container plist/dir.
+    UNSANDBOXED_DEFAULT="$HOME/Library/Application Support/AnemllForge"
+    UNSANDBOXED_CUSTOM="$(defaults read com.anemll.forge q4_macos_custom_weights_dir 2>/dev/null || true)"
+    SANDBOX_PLIST="$HOME/Library/Containers/com.anemll.forge/Data/Library/Preferences/com.anemll.forge.plist"
+    SANDBOX_CUSTOM=""
+    if [[ -f "$SANDBOX_PLIST" ]]; then
+        SANDBOX_CUSTOM="$(defaults read "$SANDBOX_PLIST" q4_macos_custom_weights_dir 2>/dev/null || true)"
+    fi
+    SANDBOX_DEFAULT="$HOME/Library/Containers/com.anemll.forge/Data/Library/Application Support/AnemllForge"
+
+    if has_qwen4_weights "$UNSANDBOXED_CUSTOM"; then
+        WEIGHTS_DIR="$UNSANDBOXED_CUSTOM"
+    elif has_qwen4_weights "$UNSANDBOXED_DEFAULT"; then
+        WEIGHTS_DIR="$UNSANDBOXED_DEFAULT"
+    elif has_qwen4_weights "$SANDBOX_CUSTOM"; then
+        WEIGHTS_DIR="$SANDBOX_CUSTOM"
+        echo "[WEIGHTS] Auto-detected sandboxed custom weights dir: $WEIGHTS_DIR"
+    elif has_qwen4_weights "$SANDBOX_DEFAULT"; then
+        WEIGHTS_DIR="$SANDBOX_DEFAULT"
+        echo "[WEIGHTS] Auto-detected sandboxed default weights dir: $WEIGHTS_DIR"
+    elif [[ -n "$SANDBOX_CUSTOM" && ! -d "$SANDBOX_CUSTOM" ]]; then
+        echo "WARN: Sandboxed custom weights dir is configured as '$SANDBOX_CUSTOM' but does not exist (external volume unmounted?)." >&2
+    fi
+fi
+
+if [[ -n "$WEIGHTS_DIR" ]]; then
+    WEIGHTS_DIR="${WEIGHTS_DIR/#\~/$HOME}"
+    if (( DRY_RUN == 0 )) && [[ ! -d "$WEIGHTS_DIR" ]]; then
+        echo "ERROR: Weights directory not found: $WEIGHTS_DIR" >&2
+        echo "If weights live on an external SSD, mount the volume first (e.g. 'diskutil list' / 'diskutil mount <disk>')." >&2
+        exit 1
+    fi
+    export ANEMLL_FORGE_DATA_DIR="$WEIGHTS_DIR"
+fi
+
+# Warn early if running over headless SSH with no desktop GUI login (AppKit app requires a WindowServer session)
+if ! who 2>/dev/null | awk '$2 == "console" { found=1 } END { exit !found }'; then
+    echo "WARN: No active macOS desktop ('console') login detected. AnemllForgeMac is an AppKit app and may hang over SSH until a user logs into the GUI session." >&2
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Fail-closed binary provenance & cache-safety check (NO /Applications fallback!)
 # ---------------------------------------------------------------------------
 resolve_app_bin() {
     local cand="$1"
@@ -134,8 +242,31 @@ resolve_app_bin() {
     fi
 }
 
+bin_has_ncm_guard() {
+    python3 -c 'import sys; sys.exit(0 if b"[NO_CACHE_MUTATIONS]" in open(sys.argv[1], "rb").read() else 1)' "$1"
+}
+
+if (( DO_BUILD == 0 )) && [[ -z "$APP_BIN" ]]; then
+    echo "ERROR: Refusing to fall back to an unverified /Applications or cached binary." >&2
+    echo "       Pass --build (recommended) OR --app <path> with matching build_meta.json / Info.plist commit+sha256 / --verified-commit + --verified-sha256." >&2
+    exit 2
+fi
+if (( DO_BUILD == 1 )) && [[ -n "$APP_BIN" ]]; then
+    echo "ERROR: Pass either --build OR --app <path>, not both." >&2
+    exit 2
+fi
+if (( ALLOW_DIRTY_APP == 0 && APP_SRC_DIRTY > 0 )); then
+    echo "ERROR: App/engine sources (research/qwen4/ios_qwen4_verify or m6_ane) have $APP_SRC_DIRTY uncommitted changes." >&2
+    echo "       Use a clean worktree (so checkout provenance matches the binary) or pass --allow-dirty-app to override." >&2
+    exit 2
+fi
+
+ACTUAL_BIN_SHA256="dry_run"
+BINARY_PROVENANCE=""
+BUILT_APP_SRC_DIRTY="$APP_SRC_DIRTY"
 if (( DO_BUILD == 1 )); then
     BUILD_DD="$OUT_DIR/derived_data"
+    BINARY_PROVENANCE="built_from_worktree:${GIT_SHA}"
     echo "[BUILD] Building Release AnemllForgeMac from $REPO_ROOT (commit $GIT_SHA)..."
     if (( DRY_RUN == 0 )); then
         xcodebuild \
@@ -149,32 +280,130 @@ if (( DO_BUILD == 1 )); then
                 tail -n 30 "$OUT_DIR/build.log" >&2
                 exit 1
             }
-        APP_BIN="$BUILD_DD/Build/Products/Release/AnemllForgeMac.app/Contents/MacOS/AnemllForgeMac"
+        BUILT_APP="$BUILD_DD/Build/Products/Release/AnemllForgeMac.app"
+        APP_BIN="$BUILT_APP/Contents/MacOS/AnemllForgeMac"
+        ACTUAL_BIN_SHA256="$(shasum -a 256 "$APP_BIN" | awk '{print $1}')"
+        BUILT_APP_SRC_DIRTY="$APP_SRC_DIRTY"
+        BINARY_PROVENANCE="built_from_worktree:${GIT_SHA}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+        if (( APP_SRC_DIRTY > 0 )); then
+            BINARY_PROVENANCE="${BINARY_PROVENANCE}:built_dirty_app=${APP_SRC_DIRTY}"
+        fi
+        if [[ -f "$BUILT_APP/Contents/Info.plist" ]]; then
+            plutil -replace AnemllBuildCommit -string "$GIT_FULL_SHA" "$BUILT_APP/Contents/Info.plist" 2>/dev/null || true
+            plutil -replace AnemllBuildBinSHA256 -string "$ACTUAL_BIN_SHA256" "$BUILT_APP/Contents/Info.plist" 2>/dev/null || true
+            plutil -replace AnemllBuildAppSrcDirty -string "$APP_SRC_DIRTY" "$BUILT_APP/Contents/Info.plist" 2>/dev/null || true
+        fi
+        python3 - "$BUILD_DD/build_meta.json" "$GIT_SHA" "$GIT_FULL_SHA" "$GIT_BRANCH" "$ACTUAL_BIN_SHA256" "$APP_SRC_DIRTY" <<'PY'
+import datetime, json, sys
+p, sha, fsha, br, bsha, dirty = sys.argv[1:7]
+json.dump({"git_sha": sha, "git_full_sha": fsha, "git_branch": br, "app_src_dirty": int(dirty), "bin_sha256": bsha,
+           "built_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, open(p, "w"), indent=2)
+PY
     else
         APP_BIN="$BUILD_DD/Build/Products/Release/AnemllForgeMac.app/Contents/MacOS/AnemllForgeMac"
     fi
-fi
-
-if [[ -n "$APP_BIN" ]]; then
+else
+    APP_ORIG="$APP_BIN"
     RESOLVED="$(resolve_app_bin "$APP_BIN" || true)"
     if [[ -n "$RESOLVED" ]]; then APP_BIN="$RESOLVED"; fi
-else
-    for cand in \
-        "/Applications/AnemllForgeMac.app" \
-        "$HOME/Applications/AnemllForgeMac.app" \
-        "$REPO_ROOT/build/Build/Products/Release/AnemllForgeMac.app"; do
-        RESOLVED="$(resolve_app_bin "$cand" || true)"
-        if [[ -n "$RESOLVED" ]]; then
-            APP_BIN="$RESOLVED"
-            break
+    if (( DRY_RUN == 0 )) && [[ ! -x "$APP_BIN" ]]; then
+        echo "ERROR: AnemllForgeMac binary not found at: $APP_BIN" >&2
+        exit 2
+    fi
+    if (( DRY_RUN == 0 )); then
+        ACTUAL_BIN_SHA256="$(shasum -a 256 "$APP_BIN" | awk '{print $1}')"
+    fi
+    APP_BUNDLE_DIR=""
+    if [[ -d "$APP_ORIG" && "$APP_ORIG" == *.app ]]; then
+        APP_BUNDLE_DIR="$APP_ORIG"
+    elif [[ "$APP_BIN" == *.app/Contents/MacOS/* ]]; then
+        APP_BUNDLE_DIR="$(dirname "$(dirname "$(dirname "$APP_BIN")")")"
+    fi
+    META_CAND=""
+    if [[ -n "$APP_BUNDLE_DIR" ]]; then
+        META_CAND="$(dirname "$(dirname "$(dirname "$(dirname "$APP_BUNDLE_DIR")")")")/build_meta.json"
+    else
+        META_CAND="$(dirname "$APP_BIN")/build_meta.json"
+    fi
+    META_SHA=""; META_FULL_SHA=""; META_BIN_SHA256=""; META_APP_SRC_DIRTY="unknown"
+    if [[ -f "$META_CAND" ]]; then
+        META_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("git_sha",""))' "$META_CAND" 2>/dev/null || true)"
+        META_FULL_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("git_full_sha",""))' "$META_CAND" 2>/dev/null || true)"
+        META_BIN_SHA256="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("bin_sha256",""))' "$META_CAND" 2>/dev/null || true)"
+        META_APP_SRC_DIRTY="$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get("app_src_dirty",None); print(v if isinstance(v,int) and not isinstance(v,bool) and v>=0 else "unknown")' "$META_CAND" 2>/dev/null || echo "unknown")"
+    fi
+    PLIST_COMMIT=""; PLIST_BIN_SHA256=""; PLIST_APP_SRC_DIRTY="unknown"
+    if [[ -n "$APP_BUNDLE_DIR" && -f "$APP_BUNDLE_DIR/Contents/Info.plist" ]]; then
+        PLIST_COMMIT="$(plutil -extract AnemllBuildCommit raw -o - "$APP_BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
+        PLIST_BIN_SHA256="$(plutil -extract AnemllBuildBinSHA256 raw -o - "$APP_BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
+        _raw_pd="$(plutil -extract AnemllBuildAppSrcDirty raw -o - "$APP_BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
+        if [[ "$_raw_pd" =~ ^[0-9]+$ ]]; then PLIST_APP_SRC_DIRTY="$_raw_pd"; fi
+        unset _raw_pd
+    fi
+    if [[ -n "$VERIFIED_COMMIT" ]] && [[ "$GIT_SHA" != "$VERIFIED_COMMIT" && "$GIT_FULL_SHA" != "$VERIFIED_COMMIT"* ]]; then
+        echo "ERROR: --verified-commit '$VERIFIED_COMMIT' does not match repo HEAD '$GIT_SHA' ($GIT_FULL_SHA)." >&2
+        exit 2
+    fi
+    if (( DRY_RUN == 0 )) && [[ -n "$VERIFIED_SHA256" && "$ACTUAL_BIN_SHA256" != "$VERIFIED_SHA256" ]]; then
+        echo "ERROR: --verified-sha256 '$VERIFIED_SHA256' does not match actual binary SHA-256 '$ACTUAL_BIN_SHA256' ($APP_BIN)." >&2
+        exit 2
+    fi
+    if [[ -f "$META_CAND" ]]; then
+        if [[ "$META_SHA" != "$GIT_SHA" && "$META_FULL_SHA" != "$GIT_FULL_SHA" ]]; then
+            echo "ERROR: Prebuilt app build_meta.json commit '$META_SHA' does not match repo HEAD '$GIT_SHA'." >&2
+            exit 2
         fi
-    done
+        if (( DRY_RUN == 0 )) && [[ -z "$META_BIN_SHA256" || "$META_BIN_SHA256" != "$ACTUAL_BIN_SHA256" ]]; then
+            echo "ERROR: Prebuilt app build_meta.json bin_sha256 '${META_BIN_SHA256:-MISSING}' does not match actual binary '$ACTUAL_BIN_SHA256'." >&2
+            exit 2
+        fi
+        BUILT_APP_SRC_DIRTY="$META_APP_SRC_DIRTY"
+        BINARY_PROVENANCE="prebuilt_from_build_meta:${META_SHA}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+    elif [[ -n "$PLIST_COMMIT" ]]; then
+        if [[ "$PLIST_COMMIT" != "$GIT_FULL_SHA" && "$PLIST_COMMIT" != "$GIT_SHA"* ]]; then
+            echo "ERROR: Embedded Info.plist AnemllBuildCommit '$PLIST_COMMIT' does not match repo HEAD '$GIT_FULL_SHA'." >&2
+            exit 2
+        fi
+        if (( DRY_RUN == 0 )) && [[ -z "$PLIST_BIN_SHA256" || "$PLIST_BIN_SHA256" != "$ACTUAL_BIN_SHA256" ]]; then
+            echo "ERROR: Embedded Info.plist AnemllBuildBinSHA256 '${PLIST_BIN_SHA256:-MISSING}' does not match actual binary '$ACTUAL_BIN_SHA256'." >&2
+            exit 2
+        fi
+        BUILT_APP_SRC_DIRTY="$PLIST_APP_SRC_DIRTY"
+        BINARY_PROVENANCE="prebuilt_from_info_plist:${PLIST_COMMIT:0:7}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+    elif [[ -n "$VERIFIED_COMMIT" && -n "$VERIFIED_SHA256" ]]; then
+        BUILT_APP_SRC_DIRTY="unknown"
+        BINARY_PROVENANCE="external_app_verified:${VERIFIED_COMMIT}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+    elif [[ -n "$VERIFIED_COMMIT" ]]; then
+        echo "ERROR: --verified-commit '$VERIFIED_COMMIT' alone only matches checkout HEAD and is not bound to binary '$APP_BIN'." >&2
+        echo "       Pass --verified-sha256 <actual_sha256> alongside --verified-commit, use a --build app, or pass --build." >&2
+        exit 2
+    else
+        echo "ERROR: Unverified --app binary '$APP_BIN' (no matching build_meta.json, Info.plist commit+sha256, or --verified-commit + --verified-sha256)." >&2
+        exit 2
+    fi
+    if [[ "$BUILT_APP_SRC_DIRTY" =~ ^[0-9]+$ ]] && (( BUILT_APP_SRC_DIRTY > 0 )); then
+        if (( ALLOW_DIRTY_APP == 0 )); then
+            echo "ERROR: Prebuilt app was built from dirty app/engine sources (built_app_src_dirty=$BUILT_APP_SRC_DIRTY); refusing reuse without --allow-dirty-app." >&2
+            exit 2
+        fi
+        BINARY_PROVENANCE="${BINARY_PROVENANCE}:built_dirty_app=${BUILT_APP_SRC_DIRTY}"
+    elif [[ "$BUILT_APP_SRC_DIRTY" == "unknown" ]]; then
+        BINARY_PROVENANCE="${BINARY_PROVENANCE}:built_dirty_unknown"
+    fi
+    if (( APP_SRC_DIRTY > 0 )); then
+        BINARY_PROVENANCE="${BINARY_PROVENANCE}:dirty_app_override"
+    fi
 fi
 
+export Q4H_SKIP_BOOT_CACHE_VERIFY=1
 if (( DRY_RUN == 0 )) && [[ ! -x "$APP_BIN" ]]; then
     echo "ERROR: AnemllForgeMac binary not found." >&2
-    echo "Pass --app /path/to/AnemllForgeMac.app or --build to compile from source." >&2
-    exit 1
+    exit 2
+fi
+if (( DRY_RUN == 0 )) && ! bin_has_ncm_guard "$APP_BIN"; then
+    echo "ERROR: Binary at $APP_BIN does not include -no_cache_mutations cache-safety protection; refusing to launch." >&2
+    echo "       Rebuild with --build from a cache-safe commit or pass a verified -no_cache_mutations binary." >&2
+    exit 2
 fi
 
 echo "========================================================================"
@@ -182,8 +411,13 @@ echo "ANEMLL Forge Mac GPU Profiler"
 echo "  Chip:     $CHIP_BRAND (${RAM_GB} GB RAM)"
 echo "  GPU:      $GPU_INFO"
 echo "  macOS:    $OS_VER ($OS_BUILD)"
-echo "  Commit:   $GIT_SHA ($GIT_BRANCH, dirty=$GIT_DIRTY)"
-echo "  Binary:   $APP_BIN"
+echo "  Commit:    $GIT_SHA ($GIT_BRANCH, dirty=$GIT_DIRTY, built_app_src_dirty=$BUILT_APP_SRC_DIRTY, checkout_app_src_dirty=$APP_SRC_DIRTY)"
+echo "  Provenance:$BINARY_PROVENANCE"
+echo "  Binary:    $APP_BIN"
+echo "  BinSHA256: $ACTUAL_BIN_SHA256"
+if [[ -n "${ANEMLL_FORGE_DATA_DIR:-}" ]]; then
+    echo "  Weights:  $ANEMLL_FORGE_DATA_DIR"
+fi
 echo "  Cache:    ${MOE_CACHE_MIB} MiB | MTP=${MTP_DEPTH} | Cool=${COOL_SEC}s | Quick=${QUICK} | Skip64K=${SKIP_64K} | UltraAB=${DO_ULTRA_AB}(only=${ULTRA_AB_ONLY},rounds=${AB_ROUNDS},pm=${DO_POWERMETRICS})"
 echo "  Output:   $OUT_DIR"
 echo "========================================================================"
@@ -192,6 +426,10 @@ echo "========================================================================"
 # 3. Runner helper with cooldown
 # ---------------------------------------------------------------------------
 RUN_COUNT=0
+LAUNCH_FAILURES=0
+LAUNCH_SUCCESSES=0
+LAUNCHED_MANIFEST="$OUT_DIR/.launched_cases"
+if (( DRY_RUN == 0 )); then : > "$LAUNCHED_MANIFEST"; fi
 # Another Forge app on the GPU spoils a launch: look for one while ours runs and mark the log.
 other_app_running() {
     local p
@@ -207,6 +445,7 @@ run_marked() {  # log, command...
     while kill -0 "$pid" 2>/dev/null; do if other_app_running "$pid"; then seen=1; fi; sleep 0.5; done
     wait "$pid" || rc=$?
     if (( seen )); then echo "[DISTURBED] another Forge app was running" >> "$log"; echo "  WARN: another Forge app was running during this launch"; fi
+    echo "[EXIT_CODE] rc=$rc" >> "$log"
     return $rc
 }
 run_case_cool() {
@@ -222,7 +461,7 @@ run_case_cool() {
     fi
     RUN_COUNT=$(( RUN_COUNT + 1 ))
 
-    local cmd=("$APP_BIN" -hybrid_full -autoexit -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" "$@")
+    local cmd=("$APP_BIN" -hybrid_full -autoexit -no_cache_mutations -NSAppSleepDisabled YES -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" "$@")
     echo "[RUN $RUN_COUNT] $name"
     echo "  env: ${extra_env:-<default>}"
     echo "  cmd: ${cmd[*]}"
@@ -231,19 +470,26 @@ run_case_cool() {
         return 0
     fi
 
-    local t0
+    local t0 rc=0
     t0="$(date +%s)"
     if [[ -n "$extra_env" ]]; then
         # shellcheck disable=SC2086
-        run_marked "$log" env $extra_env "${cmd[@]}" || {
-            echo "  WARN: $name exited non-zero (see $log)"
-        }
+        run_marked "$log" env $extra_env "${cmd[@]}" || rc=$?
     else
-        run_marked "$log" "${cmd[@]}" || {
-            echo "  WARN: $name exited non-zero (see $log)"
-        }
+        run_marked "$log" "${cmd[@]}" || rc=$?
     fi
+    if (( rc != 0 )); then
+        LAUNCH_FAILURES=$(( LAUNCH_FAILURES + 1 ))
+        echo "  WARN: $name exited non-zero (rc=$rc; see $log)"
+    else
+        LAUNCH_SUCCESSES=$(( LAUNCH_SUCCESSES + 1 ))
+    fi
+    printf '%s\t%d\n' "$name" "$rc" >> "$LAUNCHED_MANIFEST"
     local dt=$(( $(date +%s) - t0 ))
+    if ! grep -Fq "[NO_CACHE_MUTATIONS] enabled=1" "$log" 2>/dev/null; then
+        echo "ERROR: $name log is missing [NO_CACHE_MUTATIONS] enabled=1 startup marker ($log); aborting fail-closed." >&2
+        exit 2
+    fi
 
     # Print quick one-line preview
     local pf_line dec_line pk_line vr_line
@@ -284,44 +530,83 @@ if (( QUICK == 0 )); then
             -prompt tetris -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 2
         run_case "p1_decode_prose_${kv}_mtp${MTP_DEPTH}" "" \
             -prompt prose -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 2
+        if (( RELEASE_MODE == 1 )); then
+            run_case "p1_decode_math_${kv}_mtp${MTP_DEPTH}" "" \
+                -prompt math -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 2
+            if [[ -f "$SCRIPT_DIR/v026_ab/prompts/code_edit.txt" ]]; then
+                run_case "p1_decode_code_edit_${kv}_mtp${MTP_DEPTH}" "" \
+                    -prompt "file:$SCRIPT_DIR/v026_ab/prompts/code_edit.txt" -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 512 -runs 2
+            fi
+        fi
     done
-    # MTP depth comparison on c11 (checks if serial T=1 drafter favors shallower MTP on Ultra)
-    if (( MTP_DEPTH != 5 )); then
+    # MTP depth comparison on c11 (checks if serial T=1 drafter favors shallower MTP on Ultra; skipped in --release)
+    if (( RELEASE_MODE == 0 && MTP_DEPTH != 5 )); then
         run_case "p1_decode_c11_fp16_mtp5" "" \
             -prompt c11 -kv_fmt fp16 -mtp 5 -max_ctx 16384 -n_gen 256 -runs 2
     fi
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 2: Clean Prefill Sweep (4K -> 16K -> 64K + post-prefill decode + PASSKEY)
+# Phase 2: Clean Prefill Sweep (4K -> 16K -> 32K -> 64K + post-prefill decode + PASSKEY)
 # ---------------------------------------------------------------------------
 echo ""
-echo "=== Phase 2: Clean Prefill Sweep ==="
-run_case "p2_prefill4k_fp16_i8def" "" \
-    -prompt prefill4k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
-run_case "p2_prefill4k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
-    -prompt prefill4k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
-run_case "p2_prefill16k_fp16_i8def" "" \
-    -prompt prefill16k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
-run_case "p2_prefill16k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
-    -prompt prefill16k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
+echo "=== Phase 2: Clean Prefill Sweep (4K / 16K / 32K / 64K) ==="
+if (( RELEASE_MODE == 1 )); then
+    for kv in "${KV_LIST[@]}"; do
+        run_case "p2_prefill4k_${kv}_i8def" "" \
+            -prompt prefill4k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
+        if (( SKIP_16K == 0 )); then
+            run_case "p2_prefill16k_${kv}_i8def" "" \
+                -prompt prefill16k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
+        fi
+        if (( SKIP_32K == 0 )); then
+            run_case "p2_prefill32k_${kv}_i8def" "" \
+                -prompt prefill32k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 40960 -n_gen 64 -runs 2
+        fi
+        if (( SKIP_64K == 0 )); then
+            run_case "p2_prefill64k_${kv}_i8def" "" \
+                -prompt prefill64k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 64 -runs 2
+        fi
+    done
+else
+    PF_KV="${KV_LIST[0]}"
+    run_case "p2_prefill4k_${PF_KV}_i8def" "" \
+        -prompt prefill4k -kv_fmt "$PF_KV" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
+    run_case "p2_prefill4k_${PF_KV}_i8_15" "Q4H_I8_PREFILL=15" \
+        -prompt prefill4k -kv_fmt "$PF_KV" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
+    if (( SKIP_16K == 0 )); then
+        run_case "p2_prefill16k_${PF_KV}_i8def" "" \
+            -prompt prefill16k -kv_fmt "$PF_KV" -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
+        run_case "p2_prefill16k_${PF_KV}_i8_15" "Q4H_I8_PREFILL=15" \
+            -prompt prefill16k -kv_fmt "$PF_KV" -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
+    fi
+    if (( SKIP_32K == 0 )); then
+        run_case "p2_prefill32k_fp16_i8def" "" \
+            -prompt prefill32k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 40960 -n_gen 64 -runs 2
+        if [[ "$KV_ONLY" != "fp16" ]]; then
+            run_case "p2_prefill32k_kv8_i8def" "" \
+                -prompt prefill32k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 40960 -n_gen 64 -runs 2
+        fi
+    fi
 
-if (( SKIP_64K == 0 )); then
-    run_case "p2_prefill64k_fp16_i8def" "" \
-        -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 64 -runs 2
-    run_case "p2_prefill64k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
-        -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 64 -runs 2
-    if [[ "$KV_ONLY" != "fp16" ]]; then
-        run_case "p2_prefill64k_kv8_i8def" "" \
-            -prompt prefill64k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 64 -runs 2
-        run_case "p2_prefill64k_kv8_i8_15" "Q4H_I8_PREFILL=15" \
-            -prompt prefill64k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 64 -runs 2
+    if (( SKIP_64K == 0 )); then
+        run_case "p2_prefill64k_fp16_i8def" "" \
+            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 64 -runs 2
+        run_case "p2_prefill64k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
+            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 64 -runs 2
+        if [[ "$KV_ONLY" != "fp16" ]]; then
+            run_case "p2_prefill64k_kv8_i8def" "" \
+                -prompt prefill64k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 64 -runs 2
+            run_case "p2_prefill64k_kv8_i8_15" "Q4H_I8_PREFILL=15" \
+                -prompt prefill64k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 64 -runs 2
+        fi
     fi
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 3: Deep GPU Kernel-Stage Profiling (isolated runs)
+# Phase 3: Deep GPU Kernel-Stage Profiling (isolated runs; skipped in --release)
 # ---------------------------------------------------------------------------
+if (( RELEASE_MODE == 0 )); then
 echo ""
 echo "=== Phase 3: GPU Kernel-Stage Profiling ==="
 
@@ -330,8 +615,13 @@ run_case "p3_prof_decode_sites_fp16" "Q4H_PROFILE_SITES=1 Q4H_PROFILE_CYCLES=1" 
     -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
 
 # 3b. Exact 40-layer verify (every live batch T on cycles 10..19) + 1-step blk.40 MTP drafter stages
-run_case "p3_prof_decode_40l_mtp_fp16" "Q4H_PROFILE_40L=1 Q4H_PROFILE_MTP=1" \
-    -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
+#     These instrumentation hooks run inside the resident-graph path (all_experts_resident, >=10240 MiB cache).
+if (( MOE_CACHE_MIB >= 10240 )); then
+    run_case "p3_prof_decode_40l_mtp_fp16" "Q4H_PROFILE_40L=1 Q4H_PROFILE_MTP=1" \
+        -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
+else
+    echo "  [skip] p3_prof_decode_40l_mtp_fp16 (40L/MTP stage profiler requires resident expert cache >= 10240 MiB; current moe_cache=${MOE_CACHE_MIB} MiB)"
+fi
 
 # 3c. Prefill per-stage GPU timings at 4K (default I8=3 and full I8=15)
 #     Use -n_gen 1 since Q4H_PROFILE_PF repeats layer 0/2 stages in-place to time them.
@@ -343,16 +633,17 @@ run_case "p3_prof_pf4k_i8_15" "Q4H_I8_PREFILL=15 Q4H_PROFILE_PF=1 Q4H_PROFILE_SI
 # 3d. Prefill 64K GDN vs QSA split & idle gaps (plus optional QSA repeat micro-profile)
 if (( SKIP_64K == 0 )); then
     run_case "p3_prof_pf64k_sites_i8_15" "Q4H_I8_PREFILL=15 Q4H_PROFILE_SITES=1" \
-        -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 1 -runs 1
+        -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 1 -runs 1
     if (( DO_QSA_REP == 1 )); then
         run_case "p3_prof_pf64k_qsa_scores" "Q4H_I8_PREFILL=15 Q4H_QSA_REP=1" \
-            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 1 -runs 1
+            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 1 -runs 1
         run_case "p3_prof_pf64k_qsa_select" "Q4H_I8_PREFILL=15 Q4H_QSA_REP=2" \
-            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 1 -runs 1
+            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 1 -runs 1
         run_case "p3_prof_pf64k_qsa_attend" "Q4H_I8_PREFILL=15 Q4H_QSA_REP=4" \
-            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 1 -runs 1
+            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 1 -runs 1
     fi
 fi
+fi # RELEASE_MODE == 0
 fi # ULTRA_AB_ONLY == 0
 
 # ---------------------------------------------------------------------------
@@ -390,9 +681,22 @@ if (( DO_ULTRA_AB == 1 )); then
                 sudo powermetrics --samplers gpu_power -i 200 -n 600 > "$OUT_DIR/u4_powermetrics_gpu.log" 2>&1 &
                 PM_PID=$!
                 sleep 1
-                "$APP_BIN" -hybrid_full -autoexit -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" \
+                PM_RC=0
+                "$APP_BIN" -hybrid_full -autoexit -no_cache_mutations -NSAppSleepDisabled YES -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" \
                     -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 1500 -runs 1 \
-                    > "$OUT_DIR/u4_powermetrics_c11.log" 2>&1 || true
+                    > "$OUT_DIR/u4_powermetrics_c11.log" 2>&1 || PM_RC=$?
+                echo "[EXIT_CODE] rc=$PM_RC" >> "$OUT_DIR/u4_powermetrics_c11.log"
+                printf 'u4_powermetrics_c11\t%d\n' "$PM_RC" >> "$LAUNCHED_MANIFEST"
+                if (( PM_RC != 0 )); then
+                    LAUNCH_FAILURES=$(( LAUNCH_FAILURES + 1 ))
+                    echo "  WARN: u4_powermetrics_c11 exited non-zero (rc=$PM_RC)"
+                fi
+                if ! grep -Fq "[NO_CACHE_MUTATIONS] enabled=1" "$OUT_DIR/u4_powermetrics_c11.log" 2>/dev/null; then
+                    sudo kill -TERM "$PM_PID" 2>/dev/null || true
+                    wait "$PM_PID" 2>/dev/null || true
+                    echo "ERROR: u4_powermetrics_c11.log is missing [NO_CACHE_MUTATIONS] enabled=1 startup marker; aborting fail-closed." >&2
+                    exit 2
+                fi
                 sleep 1
                 sudo kill -TERM "$PM_PID" 2>/dev/null || true
                 wait "$PM_PID" 2>/dev/null || true
@@ -424,19 +728,34 @@ if (( DO_ULTRA_AB == 1 )); then
     echo "--- Phase 4c: Decode Alternating A/B ($AB_ROUNDS rounds x ${#AB_PROMPTS[@]} prompts, cool=${AB_COOL_DEC}s) ---"
     for (( r = 1; r <= AB_ROUNDS; r++ )); do
         for prompt in "${AB_PROMPTS[@]}"; do
-            AB_VARS=("base" "nsg8" "nsg16" "hc_vrow0" "margin_14_28")
+            # Match actual per-chip defaults so no variant tests the default against itself:
+            # - NAX Ultras (M5/M6 Ultra): default NSG=8, margins 1.4/2.8, chain=1, layout=0
+            # - Non-NAX Ultras (M2/M3 Ultra): default NSG=4, margins 0.6/1.4, chain=1, layout=0
+            # - M5 Max / M6: default layout=1, chain=1 (M6 also defaults margins 1.4/2.8)
+            IS_NAX_CHIP=0; if [[ "$CHIP_BRAND" == *M5* || "$CHIP_BRAND" == *M6* ]]; then IS_NAX_CHIP=1; fi
+            IS_NAX_ULTRA=0; if (( IS_NAX_CHIP == 1 )) && [[ "$CHIP_BRAND" == *Ultra* ]]; then IS_NAX_ULTRA=1; fi
+            MARGIN_VAR="margin_14_28"; if (( IS_NAX_ULTRA == 1 )) || [[ "$CHIP_BRAND" == *M6* ]]; then MARGIN_VAR="margin_06_14"; fi
+            NSG_VAR="nsg8"; if (( IS_NAX_ULTRA == 1 )); then NSG_VAR="nsg4"; fi
+            CHAIN_VAR="chain0"
+            LAYOUT_VAR="layout"; if [[ "$CHIP_BRAND" == *M6* || "$CHIP_BRAND" == *M5*Max* ]]; then LAYOUT_VAR="layout0"; fi
+            AB_VARS=("base" "$CHAIN_VAR" "$NSG_VAR" "$LAYOUT_VAR" "vrow0" "$MARGIN_VAR")
             if [[ "$prompt" != "c11" && "$prompt" != "prose" ]]; then
                 if (( r > 1 )); then continue; fi
-                AB_VARS=("base" "margin_14_28")
+                AB_VARS=("base" "$CHAIN_VAR" "$MARGIN_VAR")
             fi
             n_vars=${#AB_VARS[@]}
             for (( i = 0; i < n_vars; i++ )); do
                 var="${AB_VARS[$(( (i + r - 1) % n_vars ))]}"
                 var_env="Q4H_PROFILE_SITES=1"; var_args=()
                 case "$var" in
+                    chain0)       var_env="$var_env Q4H_GPU_CHAIN=0" ;;   # disable GPU-chained verify->accept->rollback||catchup->draft
+                    chain1)       var_env="$var_env Q4H_GPU_CHAIN=1" ;;   # enable GPU-chained decode (opt-in on M1-M4)
                     nsg8)         var_env="$var_env Q4H_DENSE_NSG=8" ;;
-                    nsg16)        var_env="$var_env Q4H_DENSE_NSG=16" ;;
-                    hc_vrow0)     var_env="$var_env Q4H_HC_VROW=0" ;;
+                    nsg4)         var_env="$var_env Q4H_DENSE_NSG=4" ;;
+                    layout)       var_env="$var_env Q4H_M6_LAYOUT=1" ;;   # layout per weight format, tuned on the M6
+                    layout0)      var_env="$var_env Q4H_M6_LAYOUT=0" ;;   # disable per-format dense layout (default on M6/M5 Max)
+                    vrow0)        var_env="$var_env Q4H_VROW=0" ;;        # only touches verifies of 2-4 rows: 5-8 rows must not move
+                    margin_06_14) var_args=(-mtp_margin 0.6 -mtp_margin_hi 1.4) ;;
                     margin_14_28) var_args=(-mtp_margin 1.4 -mtp_margin_hi 2.8) ;;
                 esac
                 run_case_cool "$AB_COOL_DEC" "u4_dec_${prompt}_${var}_r${r}" "$var_env" \
@@ -445,12 +764,21 @@ if (( DO_ULTRA_AB == 1 )); then
         done
     done
 
-    # 4d. Per-Buffer GPU Gap / Interval Trace (Q4H_SPLIT_COMMIT=1 vs 0)
+    # 4d. Per-Buffer GPU Gap / Interval Trace (Q4H_SPLIT_COMMIT=1 vs 0, and Q4H_GPU_CHAIN toggle)
     echo ""
-    echo "--- Phase 4d: Per-Buffer GPU Interval Trace (Q4H_SPLIT_COMMIT=1 vs 0) ---"
+    echo "--- Phase 4d: Per-Buffer GPU Interval Trace (Q4H_SPLIT_COMMIT=1 vs 0, Q4H_GPU_CHAIN toggle) ---"
     run_case_cool "$AB_COOL_DEC" "u4_iv_c11_split1" \
         "Q4H_PROFILE_SITES=1 Q4H_PROFILE_IV=1 Q4H_SPLIT_COMMIT=1" \
         -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
+    if [[ "$CHIP_BRAND" == *M5* || "$CHIP_BRAND" == *M6* ]]; then
+        run_case_cool "$AB_COOL_DEC" "u4_iv_c11_chain0" \
+            "Q4H_PROFILE_SITES=1 Q4H_PROFILE_IV=1 Q4H_SPLIT_COMMIT=1 Q4H_GPU_CHAIN=0" \
+            -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
+    else
+        run_case_cool "$AB_COOL_DEC" "u4_iv_c11_chain1" \
+            "Q4H_PROFILE_SITES=1 Q4H_PROFILE_IV=1 Q4H_SPLIT_COMMIT=1 Q4H_GPU_CHAIN=1" \
+            -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
+    fi
     run_case_cool "$AB_COOL_DEC" "u4_iv_c11_split0" \
         "Q4H_PROFILE_SITES=1 Q4H_PROFILE_IV=1 Q4H_SPLIT_COMMIT=0" \
         -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
@@ -501,14 +829,31 @@ fi
 # ---------------------------------------------------------------------------
 SUMMARY="$OUT_DIR/SUMMARY.md"
 JSON_OUT="$OUT_DIR/profile_results.json"
-python3 - "$OUT_DIR" "$SUMMARY" "$JSON_OUT" "$CHIP_BRAND" "$RAM_GB" "$GPU_INFO" "$OS_VER" "$OS_BUILD" "$POWER_INFO" "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$MOE_CACHE_MIB" "$MTP_DEPTH" <<'PY'
+SUMMARY_RC=0
+python3 - "$OUT_DIR" "$SUMMARY" "$JSON_OUT" "$CHIP_BRAND" "$RAM_GB" "$GPU_INFO" "$OS_VER" "$OS_BUILD" "$POWER_INFO" "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$MOE_CACHE_MIB" "$MTP_DEPTH" "$ACTUAL_BIN_SHA256" "$APP_SRC_DIRTY" "$BUILT_APP_SRC_DIRTY" "$BINARY_PROVENANCE" "$RUN_COUNT" "$LAUNCH_FAILURES" "$LAUNCH_SUCCESSES" "$RELEASE_MODE" <<'PY' || SUMMARY_RC=$?
 import datetime, glob, json, os, re, sys
 
 (out_dir, summary_path, json_path, chip, ram_gb_s, gpu_info, os_ver, os_build,
- power_info, git_sha, git_branch, git_dirty_s, moe_cache_s, mtp_s) = sys.argv[1:15]
+ power_info, git_sha, git_branch, git_dirty_s, moe_cache_s, mtp_s,
+ bin_sha256, app_src_dirty_s, built_dirty_s, provenance, run_count_s, launch_failures_s, launch_successes_s, release_mode_s) = sys.argv[1:23]
+release_mode = (release_mode_s == "1")
 
 ram_gb = int(ram_gb_s)
 git_dirty = int(git_dirty_s)
+checkout_app_dirty = int(app_src_dirty_s)
+built_app_dirty = int(built_dirty_s) if built_dirty_s.isdigit() else "unknown"
+if (isinstance(built_app_dirty, int) and built_app_dirty > 0) or checkout_app_dirty > 0:
+    app_src_dirty_status = "dirty"
+    effective_app_dirty = built_app_dirty if (isinstance(built_app_dirty, int) and built_app_dirty > 0) else checkout_app_dirty
+elif built_app_dirty == "unknown":
+    app_src_dirty_status = "unknown"
+    effective_app_dirty = "unknown"
+else:
+    app_src_dirty_status = "clean"
+    effective_app_dirty = 0
+run_count = int(run_count_s)
+launch_failures = int(launch_failures_s)
+launch_successes = int(launch_successes_s)
 moe_cache_mib = int(moe_cache_s)
 mtp_depth = int(mtp_s)
 home_dir = os.path.expanduser("~")
@@ -623,14 +968,47 @@ if first_logs:
     for ln in t0.splitlines():
         if any(k in ln for k in [
             "Metal4 NAX=", "INT8 prefill:", "two-stage", "exact-row", "draft loop",
-            "Ultra ", "wide resident prefill", "fused GDN",
+            "Ultra ", "wide resident prefill", "fused GDN", "v026 ", "context copy:", "layer-39 trim:",
             "WARN", "GPU:", "resident", "HEAD1B", "OS:", "M3 Ultra", "sparse"
         ]):
             banner.append(sanitize(ln))
             m_nax = re.search(r"Metal4 NAX=(\d+)", ln)
             if m_nax:
                 nax_enabled = (m_nax.group(1) == "1")
-    banner = banner[:30]
+    banner = banner[:40]
+
+# Validate EVERY required launch for exit code, guard marker, fatal errors, and expected positive metrics
+metric_failures = []
+launched_cases = []
+manifest_path = os.path.join(out_dir, ".launched_cases")
+if os.path.exists(manifest_path):
+    for ln in open(manifest_path, errors="replace"):
+        parts = ln.strip().split("\t")
+        if len(parts) == 2:
+            launched_cases.append((parts[0], int(parts[1])))
+
+if run_count == 0 or not launched_cases:
+    metric_failures.append(f"no model launches executed (run_count={run_count}, manifest={len(launched_cases)})")
+
+for case_name, case_rc in launched_cases:
+    txt = read(case_name)
+    if case_rc != 0:
+        metric_failures.append(f"{case_name}: non-zero exit_code={case_rc}")
+        continue
+    if "[NO_CACHE_MUTATIONS] enabled=1" not in txt:
+        metric_failures.append(f"{case_name}: missing [NO_CACHE_MUTATIONS] enabled=1 marker")
+    if "ERROR in full hybrid engine:" in txt or "[q4h] FATAL:" in txt:
+        metric_failures.append(f"{case_name}: engine error/fatal reported despite exit 0")
+    prefer_warm = not (case_name.startswith("p3_") or case_name.startswith("u4_iv_") or case_name == "u4_powermetrics_c11")
+    pr = parse_run(txt, prefer_warm=prefer_warm)
+    need_pf = case_name.startswith("p2_") or case_name.startswith("p3_prof_pf") or case_name.startswith("u4_pf")
+    need_dec = not case_name.startswith("p3_prof_pf")
+    if need_pf and not (pr.get("pf_tok", 0) > 0 and pr.get("pf_tps", 0) > 0):
+        metric_failures.append(f"{case_name}: missing/zero prefill metrics (exit 0 without expected prefill output)")
+    if need_dec and not (pr.get("dec_tok", 0) > 0 and pr.get("dec_tps", 0) > 0):
+        metric_failures.append(f"{case_name}: missing/zero decode metrics (exit 0 without expected decode output)")
+
+profile_failed = (launch_failures > 0 or run_count == 0 or len(metric_failures) > 0)
 
 # Structured JSON payload (sanitized, safe to email or upload publicly)
 payload = {
@@ -650,10 +1028,28 @@ payload = {
         "git_sha": git_sha,
         "git_branch": git_branch,
         "git_dirty": git_dirty,
+        "app_src_dirty": effective_app_dirty,
+        "built_app_src_dirty": built_app_dirty,
+        "checkout_app_src_dirty": checkout_app_dirty,
+        "app_src_dirty_status": app_src_dirty_status,
+        "binary_provenance": provenance,
+        "bin_sha256": bin_sha256,
+        "run_count": run_count,
+        "launch_failures": launch_failures,
+        "launch_successes": launch_successes,
+        "metric_failures": len(metric_failures),
+        "failed": profile_failed,
         "moe_cache_mib": moe_cache_mib,
         "mtp_depth": mtp_depth,
+        "mode": "release" if release_mode else "profile",
         "nax_enabled": nax_enabled,
         "startup_banner": banner,
+    },
+    "validation": {
+        "passed": (not profile_failed),
+        "launch_failures": launch_failures,
+        "metric_failures": len(metric_failures),
+        "failures": metric_failures,
     },
     "decode": [],
     "prefill": [],
@@ -663,14 +1059,20 @@ payload = {
 lines = []
 lines.append(f"# ANEMLL Forge Mac GPU Profile — {chip} ({ram_gb} GB)")
 lines.append("")
-lines.append("> **To share results:** attach `profile_results.json` (privacy-sanitized, no personal paths or hostnames) or paste this `SUMMARY.md`.")
+if profile_failed:
+    lines.append(f"> **PROFILE FAILED:** `launch_failures={launch_failures}`, `metric_failures={len(metric_failures)}`, `launch_successes={launch_successes}`, `runs={run_count}`. Do **NOT** share incomplete or `0.0 tok/s` results.")
+    for mf in metric_failures[:20]:
+        lines.append(f"> - `FAIL`: {mf}")
+else:
+    lines.append("> **To share results:** attach `profile_results.json` (privacy-sanitized, no personal paths or hostnames) or paste this `SUMMARY.md`.")
 lines.append("")
 lines.append("## System & Build")
 lines.append(f"- **Chip / RAM:** {chip} / {ram_gb} GB")
 lines.append(f"- **GPU:** {gpu_info}")
 lines.append(f"- **macOS:** {os_ver} ({os_build})")
 lines.append(f"- **Power:** {power_info}")
-lines.append(f"- **Repo Commit:** `{git_sha}` (`{git_branch}`, dirty={git_dirty})")
+lines.append(f"- **Repo Commit:** `{git_sha}` (`{git_branch}`, dirty={git_dirty}, app_src_dirty={effective_app_dirty} [built={built_app_dirty}, checkout={checkout_app_dirty}, status={app_src_dirty_status}])")
+lines.append(f"- **Provenance / Binary SHA-256:** `{provenance}` | `{bin_sha256}`")
 lines.append(f"- **MoE Cache / MTP:** {moe_cache_mib} MiB / MTP{mtp_depth}")
 lines.append("")
 
@@ -690,9 +1092,13 @@ if p1_logs:
     for p in p1_logs:
         name = os.path.basename(p)[:-4].replace("p1_decode_", "")
         r = parse_run(open(p, errors="replace").read())
-        parts = name.split("_")
-        prompt_k = parts[0] if len(parts) > 0 else name
-        kv_k = parts[1] if len(parts) > 1 else ""
+        m_p1 = re.match(r"^(.+)_(fp16|kv8)_mtp\d+$", name)
+        if m_p1:
+            prompt_k, kv_k = m_p1.group(1), m_p1.group(2)
+        else:
+            parts = name.split("_")
+            prompt_k = parts[0] if len(parts) > 0 else name
+            kv_k = parts[1] if len(parts) > 1 else ""
         payload["decode"].append({
             "case": name,
             "prompt": prompt_k,
@@ -710,6 +1116,7 @@ if p1_logs:
             "footprint_mb": r.get("fp_mb"),
             "compressed_mb": r.get("comp_mb"),
             "wired_pct": r.get("wired_pct"),
+            "token_hash": r.get("token_hash"),
             "thermal": r.get("dec_thermal"),
         })
         lines.append(
@@ -719,7 +1126,7 @@ if p1_logs:
         )
     lines.append("")
 
-# Phase 2: Prefill (sorted numerically by context length: 4k -> 16k -> 64k)
+# Phase 2: Prefill (sorted numerically by context length: 4k -> 16k -> 32k -> 64k)
 def pf_sort_key(path):
     base = os.path.basename(path)
     m = re.search(r"prefill(\d+)k", base)
@@ -743,6 +1150,7 @@ if p2_logs:
             "prefill_tok_s": r.get("pf_tps"),
             "post_prefill_decode_tok_s": r.get("dec_tps"),
             "passkey": r.get("passkey"),
+            "token_hash": r.get("token_hash"),
             "split_ms": r.get("pf_split_ms"),
             "thermal": r.get("pf_thermal"),
         })
@@ -753,8 +1161,49 @@ if p2_logs:
         )
     lines.append("")
 
+if release_mode:
+    dec_map = {(d["prompt"], d["kv_fmt"]): d for d in payload["decode"]}
+    pf_map = {}
+    for p in payload["prefill"]:
+        m_ctx = re.search(r"prefill(\d+k)", p["case"])
+        if m_ctx:
+            pf_map[(m_ctx.group(1), p["kv_fmt"])] = p
+    has_code_edit = any(k[0] == "code_edit" for k in dec_map)
+    ce_hdr = " code_edit (tok/s) |" if has_code_edit else ""
+    ce_sep = "---:|" if has_code_edit else ""
+    card = [
+        f"## Release Speed Card — {chip} ({gpu_cores or '?'}c, {ram_gb} GB) @ `{git_sha}`",
+        "",
+        f"| KV | c11 (tok/s) | tetris (tok/s) | prose (tok/s) | math (tok/s) |{ce_hdr} 4K PF / Dec | 16K PF / Dec | 32K PF / Dec | 64K PF / Dec | PASSKEY |",
+        f"|---|---:|---:|---:|---:|{ce_sep}---|---|---|---|---|",
+    ]
+    for kv in ("fp16", "kv8"):
+        if not any(k[1] == kv for k in dec_map) and not any(k[1] == kv for k in pf_map):
+            continue
+        def fd(pr):
+            d = dec_map.get((pr, kv))
+            return f"{d['decode_tok_s']:.1f}" if d and d.get("decode_tok_s") else "-"
+        def fp(ctx):
+            p = pf_map.get((ctx, kv))
+            if not p or not p.get("prefill_tok_s"):
+                return "-"
+            dec_s = f"{p['post_prefill_decode_tok_s']:.1f}" if p.get("post_prefill_decode_tok_s") else "-"
+            return f"{p['prefill_tok_s']:.1f} / {dec_s}"
+        pks = [pf_map[(c, kv)].get("passkey") for c in ("4k", "16k", "32k", "64k") if (c, kv) in pf_map]
+        pk_str = f"{sum(1 for x in pks if x == 'PASS')}/{len(pks)} PASS" if pks else "-"
+        ce_val = f" {fd('code_edit')} |" if has_code_edit else ""
+        card.append(
+            f"| `{kv.upper()}` | {fd('c11')} | {fd('tetris')} | {fd('prose')} | {fd('math')} |{ce_val} "
+            f"{fp('4k')} | {fp('16k')} | {fp('32k')} | {fp('64k')} | {pk_str} |"
+        )
+    card.append("")
+    lines.extend(card)
+    with open(os.path.join(out_dir, "RELEASE_CARD.md"), "w") as cf:
+        cf.write("\n".join(card))
+
 # Phase 3: Deep GPU stage breakdowns (structured JSON + Markdown excerpts)
-lines.append("## Phase 3 — GPU Stage Breakdowns")
+if not release_mode:
+    lines.append("## Phase 3 — GPU Stage Breakdowns")
 
 # 3a. Decode sites
 txt_sites = read("p3_prof_decode_sites_fp16")
@@ -920,6 +1369,13 @@ add_extract(
     "p3_prof_decode_40l_mtp_fp16",
     ["[PROFILE_40L", "[PROFILE_MTP", "[MTP_STAGE]"],
 )
+if not release_mode and not payload["gpu_profiles"].get("decode_40l_ms", {}).get("samples") and not payload["gpu_profiles"].get("mtp_1step_us", {}).get("stages"):
+    if moe_cache_mib < 10240:
+        lines.append(f"- *40-Layer Verify & 1-Step MTP Drafter Stages:* N/A on non-resident SSD-streaming cache (`moe_cache={moe_cache_mib} MiB < 10240 MiB`).")
+        lines.append("")
+    elif txt_40l:
+        lines.append("- *40-Layer Verify & 1-Step MTP Drafter Stages:* no `[PROFILE_40L]`/`[PROFILE_MTP]` lines emitted (non-resident expert path).")
+        lines.append("")
 add_extract(
     "4K Prefill GPU Stages — Default I8 (Q4H_PROFILE_PF=1)",
     "p3_prof_pf4k_i8def",
@@ -1049,7 +1505,7 @@ if u4_micro or u4_pm or u4_dec_logs or u4_iv_logs or u4_pf_logs:
     if u4_dec_logs:
         # Group by (prompt, variant) across rounds
         grouped = {}
-        variant_order = ["base", "nsg8", "nsg16", "hc_vrow0", "margin_14_28"]
+        variant_order = ["base", "chain0", "chain1", "nsg4", "nsg8", "nsg16", "layout", "layout0", "vrow0", "hc_vrow0", "margin_06_14", "margin_14_28"]
         for p in u4_dec_logs:
             base_name = os.path.basename(p)[:-4]
             m = re.match(r"u4_dec_([^_]+)_(.+)_r(\d+)$", base_name)
@@ -1124,9 +1580,9 @@ if u4_micro or u4_pm or u4_dec_logs or u4_iv_logs or u4_pf_logs:
 
         lines.append("#### All prompts, against `base`")
         # Margins only change how many drafts are verified, not the kernels: at equal rows any change they show is noise.
-        noise = [abs(d) for g in grouped.values() for d in [verify_change(g.get("margin_14_28", []), g.get("base", []))] if d is not None]
+        noise = [abs(d) for g in grouped.values() for mk in ("margin_06_14", "margin_14_28") for d in [verify_change(g.get(mk, []), g.get("base", []))] if d is not None]
         if noise:
-            lines.append(f"> Noise check: `margin_14_28` runs the same kernels as `base`, yet its verify time differs by up to {max(noise):.2f} ms. "
+            lines.append(f"> Noise check: the margin setting runs the same kernels as `base`, yet its verify time differs by up to {max(noise):.2f} ms. "
                          "Do not read a kernel change smaller than that." + (" **Too noisy to judge the kernel settings: rerun on an idle Mac.**" if max(noise) > 0.15 else ""))
         for var_k in variant_order[1:]:
             rel, dvs = [], []
@@ -1161,12 +1617,17 @@ if u4_micro or u4_pm or u4_dec_logs or u4_iv_logs or u4_pf_logs:
                              f"gaps {[med(lambda c, i=i: c[1][i + 1][0] - c[1][i][1]) for i in range(k - 1)]}, last buffer to end {med(lambda c: c[0] - c[1][-1][1])}")
                 lines.append("")
             lines.append("```text")
-            # Keep summary lines + first 20 IV lines in markdown to stay compact
+            # Keep summary lines + representative IV lines (cap lower for wide multi-buffer traces to stay within GitHub's 65 KB issue limit)
+            max_iv_md = 4 if (cycles and k > 16) else 20
             shown = 0
+            iv_total = sum(1 for ln in iv_lines if "[q4h_m4] IV " in ln)
             for ln in iv_lines:
                 if "[q4h_m4] IV " in ln:
-                    if shown < 20:
+                    if shown < max_iv_md:
                         lines.append(ln)
+                        shown += 1
+                    elif shown == max_iv_md:
+                        lines.append(f"... ({iv_total - max_iv_md} additional IV lines in profile_results.json) ...")
                         shown += 1
                 else:
                     lines.append(ln)
@@ -1223,17 +1684,41 @@ with open(json_path, "w") as f:
     json.dump(payload, f, indent=2)
     f.write("\n")
 
-lines.append("## Machine-Readable JSON (`profile_results.json`)")
-lines.append("<details>")
-lines.append("<summary>Click to expand profile_results.json</summary>")
-lines.append("")
-lines.append("```json")
-lines.append(json.dumps(payload, indent=2))
-lines.append("```")
-lines.append("</details>")
+# Keep SUMMARY.md within GitHub's 65,536-character issue body limit (profile_results.json on disk stays full/untruncated).
+GH_LIMIT = 63500
+def render_summary(embed_obj, compact=False):
+    jtxt = json.dumps(embed_obj, separators=(",", ":")) if compact else json.dumps(embed_obj, indent=2)
+    note = " (compact; full untruncated JSON in profile_results.json)" if compact else ""
+    tail = [
+        "## Machine-Readable JSON (`profile_results.json`)",
+        "<details>",
+        f"<summary>Click to expand profile_results.json{note}</summary>",
+        "",
+        "```json",
+        jtxt,
+        "```",
+        "</details>",
+    ]
+    return "\n".join(lines + tail) + "\n"
+
+summary_text = render_summary(payload, compact=False)
+if len(summary_text) > GH_LIMIT:
+    import copy
+    slim = copy.deepcopy(payload)
+    iv_map = slim.get("ultra_ab", {}).get("split_commit_iv", {})
+    for v in iv_map.values():
+        if isinstance(v, dict) and isinstance(v.get("iv_sample"), list):
+            total = len(v["iv_sample"])
+            non_iv = [ln for ln in v["iv_sample"] if "[q4h_m4] IV " not in ln]
+            iv_first = [ln for ln in v["iv_sample"] if "[q4h_m4] IV " in ln][:2]
+            v["iv_sample"] = iv_first + non_iv
+            v["iv_sample_truncated_from"] = total
+    summary_text = render_summary(slim, compact=True)
 
 with open(summary_path, "w") as f:
-    f.write("\n".join(lines) + "\n")
+    f.write(summary_text)
+if profile_failed:
+    sys.exit(2)
 PY
 
 ISSUE_TITLE="GPU Profile: ${CHIP_BRAND} (${RAM_GB} GB) @ ${GIT_SHA}"
@@ -1241,6 +1726,17 @@ ISSUE_URL="https://github.com/Anemll/anemll-forge/issues/new?title=$(python3 -c 
 
 echo ""
 echo "========================================================================"
+if (( SUMMARY_RC != 0 || LAUNCH_FAILURES > 0 || RUN_COUNT == 0 )); then
+    echo "PROFILE FAILED (summary_rc=$SUMMARY_RC, launch_failures=$LAUNCH_FAILURES, launch_successes=$LAUNCH_SUCCESSES, runs=$RUN_COUNT)."
+    echo "Refusing to mark DONE or share incomplete/0.0 tok/s output; retained logs:"
+    echo "  JSON:     $JSON_OUT"
+    echo "  Markdown: $SUMMARY"
+    echo "========================================================================"
+    if (( DO_SUBMIT == 1 )); then
+        echo "ERROR: Refusing --submit because profile failed launch or metric validation." >&2
+    fi
+    exit 2
+fi
 echo "DONE! Share either file (both are privacy-sanitized, no personal paths):"
 echo "  JSON (email / upload): $JSON_OUT"
 echo "  Markdown + JSON:       $SUMMARY"
