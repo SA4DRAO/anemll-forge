@@ -12,7 +12,7 @@ import queue
 import threading
 import time
 import uuid
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 from urllib.parse import urlparse
 
 
@@ -118,9 +118,7 @@ class OTLPExporter:
         conn = None
         try:
             if parsed.scheme == "https":
-                import ssl
-                ctx = ssl.create_default_context()
-                conn = HTTPConnection(host, port, timeout=self.timeout)
+                conn = HTTPSConnection(host, port, timeout=self.timeout)
                 conn.request("POST", path, body=body, headers={**self._headers,
                                                               "Content-Type": "application/json"})
             else:
