@@ -1,4 +1,6 @@
 """Tests for scripts/otlp_trace.py using a local http.server as a fake OTLP collector."""
+import contextlib
+import io
 import json
 import os
 import sys
@@ -28,7 +30,7 @@ class CollectorHandler(BaseHTTPRequestHandler):
             data = None
         with CollectorHandler._lock:
             CollectorHandler._bodies.append((self.path, dict(self.headers), data))
-        self.send_response(200)
+        self.send_response(CollectorHandler._statuses.pop(0) if CollectorHandler._statuses else 200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", "2")
         self.end_headers()
@@ -37,11 +39,13 @@ class CollectorHandler(BaseHTTPRequestHandler):
 
 CollectorHandler._lock = threading.Lock()
 CollectorHandler._bodies = []
+CollectorHandler._statuses = []  # scripted responses, then 200
 
 
-def start_collector():
+def start_collector(port=0, statuses=()):
     CollectorHandler._bodies.clear()
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), CollectorHandler)
+    CollectorHandler._statuses[:] = statuses
+    srv = ThreadingHTTPServer(("127.0.0.1", port), CollectorHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 
@@ -239,6 +243,88 @@ class OTLPTraceTests(unittest.TestCase):
             otlp_trace.record_chat_completion(None, None, None, None, None)
         except Exception:
             self.fail("record_chat_completion raised")
+
+
+class RetryTests(unittest.TestCase):
+    def exporter(self, port, **kw):
+        kw = {"flush_interval": 0.1, "retry_base": 0.02, "retry_max": 0.05, **kw}
+        exp = otlp_trace.OTLPExporter(endpoint=f"http://127.0.0.1:{port}", **kw)
+        self.addCleanup(exp.stop)
+        return exp
+
+    def collector(self, port=0, statuses=()):
+        srv = start_collector(port, statuses)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv
+
+    def names(self):
+        with CollectorHandler._lock:
+            return [s["name"] for _, _, d in CollectorHandler._bodies
+                    for s in d["resourceSpans"][0]["scopeSpans"][0]["spans"]]
+
+    def wait(self, cond, timeout=5.0):
+        deadline = time.time() + timeout
+        while not cond() and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(cond())
+
+    def test_collector_down_then_recovers(self):
+        """Every span emitted during an outage arrives once, in order, after it ends."""
+        srv = start_collector()
+        port = srv.server_address[1]
+        srv.shutdown()
+        srv.server_close()
+        exp = self.exporter(port, batch_size=4)
+        start = time.time()
+        for i in range(15):
+            exp.emit_span(f"s{i}", {}, 0, 1)
+        self.assertLess(time.time() - start, 0.5, "emit_span blocked during outage")
+        time.sleep(0.3)  # several failed attempts
+        self.collector(port)
+        self.wait(lambda: len(self.names()) >= 15)
+        self.assertEqual(self.names(), [f"s{i}" for i in range(15)])
+        self.assertEqual(exp.dropped, 0)
+
+    def test_retries_429_and_5xx_with_same_span_id(self):
+        srv = self.collector(statuses=[429, 503])
+        exp = self.exporter(srv.server_address[1])
+        exp.emit_span("s", {}, 0, 1)
+        self.wait(lambda: len(self.names()) >= 3)
+        with CollectorHandler._lock:
+            ids = {d["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["spanId"]
+                   for _, _, d in CollectorHandler._bodies}
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(exp.dropped, 0)
+
+    def test_other_4xx_is_dropped_without_retry(self):
+        srv = self.collector(statuses=[401])
+        exp = self.exporter(srv.server_address[1])
+        exp.emit_span("bad", {}, 0, 1)
+        self.wait(lambda: exp.dropped == 1)
+        exp.emit_span("good", {}, 0, 1)
+        self.wait(lambda: len(self.names()) >= 2)
+        self.assertEqual(self.names(), ["bad", "good"])
+
+    def test_long_outage_is_bounded_counted_and_logged(self):
+        srv = self.collector(statuses=[503] * 10000)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            exp = self.exporter(srv.server_address[1], queue_size=5, batch_size=1)
+            exp.emit_span("s", {}, 0, 1)
+            self.wait(lambda: self.names())  # worker now holds this one
+            for _ in range(20):
+                exp.emit_span("s", {}, 0, 1)
+            self.assertEqual(exp._queue.qsize(), 5)
+            self.assertEqual(exp.dropped, 15)
+            exp._last_log = 0.0  # a minute passes
+            self.wait(lambda: "dropped 15 spans" in out.getvalue())
+
+    def test_gives_up_after_retry_window(self):
+        srv = self.collector(statuses=[503] * 10000)
+        exp = self.exporter(srv.server_address[1], retry_for=0.1)
+        exp.emit_span("s", {}, 0, 1)
+        self.wait(lambda: exp.dropped == 1)
 
 
 if __name__ == "__main__":
